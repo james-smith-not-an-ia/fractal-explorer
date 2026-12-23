@@ -313,6 +313,15 @@ class Explorer {
                 if (mostSamples > 0) samplesWanted = std::min(samplesWanted, mostSamples);
 
                 if (scene.revision() != drawnRevision || sized) {
+                    // A view that costs far more than the last one would hold the device, and the page with it, for as long
+                    // as that takes: the first draft of it is made smaller by as much, and the next ones find their size.
+                    const double work = scene.work();
+                    if (scene.kind() != drawnKind)
+                        draftScale = std::min(draftScale, 0.25);
+                    else if (work > drawnWork * 1.5)
+                        draftScale = std::max(0.125, std::floor(draftScale * std::sqrt(drawnWork / work) * 8.0) / 8.0);
+                    drawnKind = scene.kind();
+                    drawnWork = work;
                     // Something moved: a draft, as large as the last frames say the device affords.
                     const auto dw = std::max(16U, static_cast<std::uint32_t>(std::lround(width * draftScale)));
                     const auto dh = std::max(16U, static_cast<std::uint32_t>(std::lround(height * draftScale)));
@@ -327,11 +336,10 @@ class Explorer {
                     sample = 0;
                     refineRow = 0;
                     refinedRows = 0;
-                    if (bandRows == 0) bandRows = std::max(16U, height / 8);
                     drafted = true;
                 } else if (sample < samplesWanted) {
                     // At rest: the next band of the image at full size.
-                    const std::uint32_t end = std::min(height, refineRow + std::max(8U, bandRows));
+                    const std::uint32_t end = std::min(height, refineRow + std::max(1U, bandRows));
                     plan.refine = Pass{scene.frame(width, height, sample, elapsed, referenceLength, false), shaderFor(scene, renderer.hasDouble(), false), refineRow, end, sample == 0};
                     refining = true;
                     refineRow = end;
@@ -399,6 +407,11 @@ class Explorer {
             rate = 1.0 / smoothedInterval;
             // The draft follows the device: smaller when a frame took too long, larger when there is room.
             if (drafted) {
+                // The first band of the full image is sized from what the draft cost: a pixel in doubles may take several times
+                // as long as one in floats. The bands after it follow their own time.
+                const double pixels = static_cast<double>(drawnWidth) * static_cast<double>(drawnU) * static_cast<double>(drawnHeight) * static_cast<double>(drawnV);
+                bandRows = static_cast<std::uint32_t>(
+                    std::clamp(refineBudget * pixels / (std::max(ms, 0.05) * 6.0 * static_cast<double>(drawnWidth)), 1.0, static_cast<double>(drawnHeight)));
                 const double ideal = draftScale * std::sqrt(draftBudget / std::max(ms, 0.05));
                 if (ideal < draftScale * 0.88)
                     draftScale = std::max(0.125, std::min(draftScale - 0.125, std::ceil(ideal * 8.0) / 8.0));
@@ -407,7 +420,7 @@ class Explorer {
             }
             if (refining) {
                 const double ideal = static_cast<double>(bandRows) * std::clamp(rest, refineBudget, 3.0 * refineBudget) / std::max(ms, 0.05);
-                bandRows = static_cast<std::uint32_t>(std::clamp(std::min(ideal, 4.0 * static_cast<double>(bandRows)), 8.0, static_cast<double>(height)));
+                bandRows = static_cast<std::uint32_t>(std::clamp(std::min(ideal, 4.0 * static_cast<double>(bandRows)), 1.0, static_cast<double>(height)));
             }
         }
     }
@@ -439,6 +452,8 @@ class Explorer {
     std::uint32_t drawnWidth{0}, drawnHeight{0}, refinedRows{0};
     float drawnU{1}, drawnV{1};
     double draftScale{0.5};
+    double drawnWork{1};
+    Kind drawnKind{Kind::mandelbrot};
     double lastMs{0}, rate{0}, progress{0};
     int samplesDone{0}, samplesWanted{16}, mostSamples{0};
     std::string failure;

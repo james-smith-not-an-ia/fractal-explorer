@@ -188,7 +188,7 @@ function showZoom(value) {
     box.textContent = `×${value < 10 ? value.toFixed(2) : Math.round(value).toLocaleString(language())}`;
   } else {
     const power = Math.floor(Math.log10(value));
-    box.textContent = `×${(value / 10 ** power).toFixed(1)} · 10${[...String(power)].map(digit => digits[digit]).join('')}`;
+    box.textContent = `×${(value / 10 ** power).toFixed(1)}·10${[...String(power)].map(digit => digits[digit]).join('')}`;
   }
 }
 

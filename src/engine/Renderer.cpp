@@ -50,6 +50,9 @@ std::string failed(std::string_view what, VkResult result) { return std::format(
 
 }  // namespace
 
+/// How long a fence is waited for, in nanoseconds. Work in progress ends: only a lost device takes a minute.
+inline constexpr std::uint64_t patience = 60'000'000'000ULL;
+
 struct Renderer::Impl {
     FxVulkan vk;
     VkInstance instance{VK_NULL_HANDLE};
@@ -209,7 +212,7 @@ struct Renderer::Impl {
             const std::scoped_lock lock{queueMutex};
             if (const auto r = vk.vkQueueSubmit(queue, 1, &submit, uploadFence); r != VK_SUCCESS) return std::unexpected(failed("vkQueueSubmit", r));
         }
-        if (const auto r = vk.vkWaitForFences(device, 1, &uploadFence, VK_TRUE, 5'000'000'000ULL); r != VK_SUCCESS) return std::unexpected(failed("vkWaitForFences", r));
+        if (const auto r = vk.vkWaitForFences(device, 1, &uploadFence, VK_TRUE, patience); r != VK_SUCCESS) return std::unexpected(failed("vkWaitForFences", r));
         return {};
     }
 
@@ -905,7 +908,7 @@ struct Renderer::Impl {
             const std::scoped_lock lock{queueMutex};
             if (const auto r = vk.vkQueueSubmit(queue, 1, &submit, frameFence); r != VK_SUCCESS) return std::unexpected(failed("vkQueueSubmit", r));
         }
-        if (const auto r = vk.vkWaitForFences(device, 1, &frameFence, VK_TRUE, 30'000'000'000ULL); r != VK_SUCCESS) return std::unexpected(failed("vkWaitForFences", r));
+        if (const auto r = vk.vkWaitForFences(device, 1, &frameFence, VK_TRUE, patience); r != VK_SUCCESS) return std::unexpected(failed("vkWaitForFences", r));
         Timing timing;
         timing.total = timing.fractal = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();
         std::array<std::uint64_t, 2> times{};

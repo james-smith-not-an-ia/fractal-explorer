@@ -84,6 +84,8 @@ details:not([open]) > summary::after { transform: rotate(-45deg); }
 .slider span, .slider output { position: absolute; top: 0; line-height: 38px; pointer-events: none; }
 .slider span { left: 14px; }
 .slider output { right: 13px; font-variant-numeric: tabular-nums; color: var(--soft); }
+/* Near its end the handle would cover the value, which then follows on its left. */
+.slider[data-far="true"] output { right: calc((100% - 15px) * (1 - var(--at)) + 18px); }
 .slider.held output { color: var(--text); }
 .slider[data-changed="true"] output::before { content: ""; display: inline-block; width: 5px; height: 5px; margin-right: 7px; border-radius: 50%; background: var(--accent); vertical-align: 2px; }
 
@@ -115,7 +117,7 @@ details:not([open]) > summary::after { transform: rotate(-45deg); }
 /* Bottom left: where one is, and what the engine does. */
 #hud { left: 18px; bottom: 18px; width: 252px; padding: 14px 16px 12px; font-variant-numeric: tabular-nums; }
 .depth { display: flex; align-items: baseline; justify-content: space-between; }
-#zoom { font-size: 25px; font-weight: 640; letter-spacing: -0.02em; }
+#zoom { white-space: nowrap; font-size: 23px; font-weight: 640; letter-spacing: -0.02em; }
 #zoom sup { font-size: 0.58em; vertical-align: 0.62em; line-height: 0; }
 .tier { font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: var(--fill-strong); color: var(--soft); }
 .tier.deep { background: linear-gradient(90deg, rgba(124, 199, 255, 0.4), rgba(199, 146, 255, 0.45)); color: #fff; }

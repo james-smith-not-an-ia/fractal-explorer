@@ -307,6 +307,8 @@ class Scene {
     [[nodiscard]] Precision precision(bool draft = false) const {
         return solid() ? Precision::single : choosePrecision(current, get("power"), halfHeight(), hasDouble, draft);
     }
+    /// What a pixel of the draft may cost, in units that only compare views of the same fractal.
+    [[nodiscard]] double work() const { return std::max(get("iterations"), 1.0) * (precision(true) == Precision::single ? 1.0 : 2.0); }
     /// How many times larger than the whole set the image is.
     [[nodiscard]] double magnification() const { return solid() ? 3.0 / distance() : 1.5 / halfHeight(); }
 

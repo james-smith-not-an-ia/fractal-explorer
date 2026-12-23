@@ -47,6 +47,7 @@ export function slider(spec, label, change) {
   let value = spec.initial, place = 0, x = 0;
   const show = () => {
     row.style.setProperty('--at', clamp(toPlace(value), 0, 1).toFixed(4));
+    row.dataset.far = toPlace(value) > 0.76;
     output.textContent = format(spec, value);
     row.setAttribute('aria-valuenow', value);
     row.dataset.changed = Math.abs(value - spec.initial) > 1e-9;
