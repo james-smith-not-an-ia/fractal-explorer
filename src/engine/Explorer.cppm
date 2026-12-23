@@ -1,7 +1,7 @@
 // The thread that draws. It owns the scene and the renderer, and decides what each frame is made of so that the window
 // answers at once whatever the device: while something moves, a draft whose size follows what the device affords; once it
 // rests, the image at full size, a band of rows at a time, then sample after sample until it is smooth.
-// Every other thread posts to it: gestures, commands of the page, the page's images.
+// Every other thread posts to it: gestures, commands of the page.
 export module fractal.engine:explorer;
 
 import std;
@@ -10,12 +10,6 @@ import :renderer;
 
 export namespace fractal::engine {
 
-/// The page's last image. Its texture stays alive until the next one is asked for.
-struct PageImage {
-    PageTexture texture{};
-    std::uint64_t number{0};  ///< Another number, another image.
-};
-
 class Explorer {
    public:
     Explorer() = default;
@@ -23,14 +17,13 @@ class Explorer {
     Explorer(const Explorer&) = delete;
     Explorer& operator=(const Explorer&) = delete;
 
-    /// Empty when the engine runs, else why it cannot. `page` is asked, each frame, for the page's image.
-    [[nodiscard]] std::string start(const NativeWindow& window, std::string_view device, std::function<PageImage()> page) {
-        if (auto why = renderer.start(window, device); !why.empty()) return why;
+    /// Empty when the engine runs, else why it cannot. Each image is given to `show`, on the engine's thread.
+    [[nodiscard]] std::string start(std::string_view device, ShowImage show) {
+        if (auto why = renderer.start(device, std::move(show)); !why.empty()) return why;
         {
             const std::scoped_lock lock{mutex};
             scene.capabilities(renderer.hasDouble());
         }
-        pageSource = std::move(page);
         running = true;
         thread = std::jthread([this] { run(); });
         return {};
@@ -48,12 +41,13 @@ class Explorer {
 
     [[nodiscard]] Renderer& device() { return renderer; }
 
-    void wake() {
+    /// The window lost the image it showed, or refused it: it is given again.
+    void redraw() {
         {
             const std::scoped_lock lock{mutex};
-            due = true;
+            again = true;
         }
-        woken.notify_all();
+        wake();
     }
 
     void resize(std::uint32_t width, std::uint32_t height, float ratio) {
@@ -62,7 +56,7 @@ class Explorer {
             windowWidth = width;
             windowHeight = height;
             pixelRatio = ratio;
-            resized = true;
+            resized = again = true;
         }
         wake();
     }
@@ -160,7 +154,7 @@ class Explorer {
         {
             const std::scoped_lock lock{mutex};
             glass = std::move(list);
-            glassChanged = true;
+            again = true;
         }
         wake();
     }
@@ -192,15 +186,14 @@ class Explorer {
             drawnHeight, renderer.deviceName(), renderer.hasDouble(), failure);
     }
 
-    /// Writes what the window shows as a PNG, with or without the page over the fractal. Waits for the frame that does it.
-    [[nodiscard]] std::expected<void, std::string> savePicture(const std::filesystem::path& path, bool withPage) {
+    /// Writes the fractal as a PNG, without the glass nor the page. Waits for the frame that does it.
+    [[nodiscard]] std::expected<void, std::string> savePicture(const std::filesystem::path& path) {
         std::future<std::expected<void, std::string>> done;
         {
             const std::scoped_lock lock{mutex};
             if (!running) return std::unexpected("the engine is stopped");
             auto& request = pictures.emplace_back();
             request.path = path;
-            request.withPage = withPage;
             done = request.done.get_future();
             due = true;
         }
@@ -218,9 +211,16 @@ class Explorer {
    private:
     struct PictureRequest {
         std::filesystem::path path;
-        bool withPage{true};
         std::promise<std::expected<void, std::string>> done;
     };
+
+    void wake() {
+        {
+            const std::scoped_lock lock{mutex};
+            due = true;
+        }
+        woken.notify_all();
+    }
 
     template <typename Change>
     void change(Change&& apply) {
@@ -243,8 +243,8 @@ class Explorer {
     void run() {
         using Clock = std::chrono::steady_clock;
         const auto started = Clock::now();
-        auto before = started;
-        std::uint64_t shownPalette = 0, shownReference = ~0ULL, shownPage = ~0ULL;
+        auto before = started, lastShown = started - shortestFrame;
+        std::uint64_t shownPalette = 0, shownReference = ~0ULL;
         std::uint32_t refineRow = 0, bandRows = 0;
         int sample = 0;
         std::vector<Panel> framePanels;
@@ -257,12 +257,15 @@ class Explorer {
         for (;;) {
             DrawPlan plan;
             std::optional<PictureRequest> picture;
-            bool uploadPalette = false, uploadReference = false, refining = false, drafted = false, panelsChanged = false;
+            bool uploadPalette = false, uploadReference = false, refining = false, drafted = false, shownAgain = false;
             std::uint32_t width = 0, height = 0;
             {
                 std::unique_lock lock{mutex};
-                const bool busy = scene.animating() || drawnRevision != scene.revision() || sample < samplesWanted || !pictures.empty() || resized || glassChanged;
+                const auto moving = [&] { return scene.animating() || drawnRevision != scene.revision(); };
+                const bool busy = moving() || sample < samplesWanted || !pictures.empty() || resized || again;
                 if (!busy && !due) woken.wait_for(lock, std::chrono::milliseconds{250}, [&] { return due || !running; });
+                // Faster than any screen would be work for nothing. The wait comes first, so that the image is of the latest gesture.
+                if (moving()) woken.wait_until(lock, lastShown + shortestFrame, [&] { return !running; });
                 if (!running) break;
                 due = false;
                 if (resized) {
@@ -270,7 +273,7 @@ class Explorer {
                     resized = false;
                 }
             }
-            // The swapchain is made again here, outside the lock: gestures are not kept waiting.
+            // The images are made again here, outside the lock: gestures are not kept waiting.
             if (const auto extent = renderer.extent()) {
                 std::tie(width, height) = *extent;
             } else {
@@ -358,35 +361,34 @@ class Explorer {
                 plan.seconds = elapsed;
                 samplesDone = sample;
                 progress = sample >= samplesWanted ? 1.0 : (static_cast<double>(sample) + static_cast<double>(refineRow) / height) / samplesWanted;
-                panelsChanged = std::exchange(glassChanged, false);
-                if (panelsChanged) framePanels = glass;
+                shownAgain = std::exchange(again, false);
+                if (shownAgain) framePanels = glass;
                 if (!pictures.empty()) {
                     picture = std::move(pictures.front());
                     pictures.pop_front();
                 }
             }
 
-            const PageImage page = pageSource ? pageSource() : PageImage{};
-            const bool pageChanged = page.number != shownPage;
-            if (!plan.draft && !plan.refine && !pageChanged && !panelsChanged && !picture) continue;
+            if (!plan.draft && !plan.refine && !shownAgain && !picture) continue;
+            // Bands follow one another faster than a screen shows them on a fast device: it is given what it can show, and the last.
+            plan.show = drafted || shownAgain || sample >= samplesWanted || Clock::now() - lastShown >= shortestFrame;
 
             if (uploadPalette) renderer.setPalette(table);
             if (uploadReference) renderer.setReference(referencePoints, draftSteps, fineSteps);
-            plan.page = page.texture;
             plan.panels = framePanels;
-            if (picture && !picture->withPage) {
-                plan.page = {};
+            if (picture) {
                 plan.panels = {};
+                plan.show = false;  // the glass is missing: the window gets its image from the next frame
             }
             Picture taken;
             const auto drawn = renderer.render(plan, picture ? &taken : nullptr);
-            shownPage = page.number;
+            if (plan.show) lastShown = Clock::now();
 
             if (picture) {
                 if (!drawn)
                     picture->done.set_value(std::unexpected(drawn.error()));
                 else if (taken.rgba.empty())
-                    picture->done.set_value(std::unexpected("the window cannot be drawn into now"));
+                    picture->done.set_value(std::unexpected("the window has no size yet"));
                 else
                     picture->done.set_value(writePng(picture->path, taken.width, taken.height, taken.rgba));
             }
@@ -399,7 +401,8 @@ class Explorer {
                 continue;
             }
             failure.clear();
-            // What the rest of the frame costs (glass, page) is not the fractal's: it does not shrink what is drawn of it.
+            if (picture || drawn->missed) again = true;
+            // What the rest of the frame costs (glass, copy) is not the fractal's: it does not shrink what is drawn of it.
             const double ms = drawn->fractal, rest = drawn->total - drawn->fractal;
             lastMs = drawn->total;
             const double interval = std::chrono::duration<double>(Clock::now() - now).count();
@@ -425,11 +428,11 @@ class Explorer {
         }
     }
 
+    static constexpr std::chrono::microseconds shortestFrame{6900};  ///< Between two images given to the window: 144 a second.
     static constexpr double draftBudget = 14.0;   ///< Milliseconds a frame may take while something moves.
     static constexpr double refineBudget = 28.0;  ///< And while the image is refined: the page stays as fluid.
 
     Renderer renderer;
-    std::function<PageImage()> pageSource;
     std::jthread thread;
 
     std::mutex mutex;
@@ -438,7 +441,7 @@ class Explorer {
     bool due{true};
     Scene scene;
     std::vector<Panel> glass;
-    bool glassChanged{false};
+    bool again{false};  ///< The image is to be shown again: the glass moved, or the window lost it.
     std::deque<PictureRequest> pictures;
     std::uint32_t windowWidth{0}, windowHeight{0};
     float pixelRatio{1};

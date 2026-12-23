@@ -13,22 +13,8 @@ __declspec(dllimport) void* __stdcall GetProcAddress(void*, const char*);
 #include <dlfcn.h>
 #endif
 
-// The X11 surface, declared here so that Xlib's headers and their macros stay out of the engine.
-extern "C" {
-struct _XDisplay;
-}
-struct FxXlibSurfaceCreateInfo {
-    VkStructureType sType;
-    const void* pNext;
-    VkFlags flags;
-    _XDisplay* dpy;
-    unsigned long window;
-};
-using FxCreateXlibSurface = VkResult(VKAPI_PTR*)(VkInstance, const FxXlibSurfaceCreateInfo*, const VkAllocationCallbacks*, VkSurfaceKHR*);
-
 #define FX_VK_GLOBAL(X) \
-    X(vkCreateInstance) \
-    X(vkEnumerateInstanceExtensionProperties)
+    X(vkCreateInstance)
 
 #define FX_VK_INSTANCE(X) \
     X(vkDestroyInstance) \
@@ -37,27 +23,21 @@ using FxCreateXlibSurface = VkResult(VKAPI_PTR*)(VkInstance, const FxXlibSurface
     X(vkGetPhysicalDeviceFeatures) \
     X(vkGetPhysicalDeviceQueueFamilyProperties) \
     X(vkGetPhysicalDeviceMemoryProperties) \
-    X(vkGetPhysicalDeviceSurfaceSupportKHR) \
-    X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) \
-    X(vkGetPhysicalDeviceSurfaceFormatsKHR) \
-    X(vkGetPhysicalDeviceSurfacePresentModesKHR) \
+    X(vkGetPhysicalDeviceFormatProperties2) \
+    X(vkGetPhysicalDeviceImageFormatProperties2) \
+    X(vkEnumerateDeviceExtensionProperties) \
     X(vkCreateDevice) \
-    X(vkDestroySurfaceKHR) \
     X(vkGetDeviceProcAddr)
 
 #define FX_VK_DEVICE(X) \
     X(vkDestroyDevice) \
     X(vkGetDeviceQueue) \
     X(vkDeviceWaitIdle) \
-    X(vkCreateSwapchainKHR) \
-    X(vkDestroySwapchainKHR) \
-    X(vkGetSwapchainImagesKHR) \
-    X(vkAcquireNextImageKHR) \
-    X(vkQueuePresentKHR) \
     X(vkQueueSubmit) \
     X(vkCreateImage) \
     X(vkDestroyImage) \
     X(vkGetImageMemoryRequirements) \
+    X(vkGetImageSubresourceLayout) \
     X(vkAllocateMemory) \
     X(vkFreeMemory) \
     X(vkBindImageMemory) \
@@ -112,18 +92,20 @@ using FxCreateXlibSurface = VkResult(VKAPI_PTR*)(VkInstance, const FxXlibSurface
     X(vkCreateFence) \
     X(vkDestroyFence) \
     X(vkWaitForFences) \
-    X(vkResetFences) \
-    X(vkCreateSemaphore) \
-    X(vkDestroySemaphore)
+    X(vkResetFences)
+
+// Only an engine that shares its images has these.
+#define FX_VK_SHARING(X) \
+    X(vkGetMemoryFdKHR)
 
 struct FxVulkan {
 #define FX_DECLARE(name) PFN_##name name{nullptr};
     FX_VK_GLOBAL(FX_DECLARE)
     FX_VK_INSTANCE(FX_DECLARE)
     FX_VK_DEVICE(FX_DECLARE)
+    FX_VK_SHARING(FX_DECLARE)
 #undef FX_DECLARE
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr{nullptr};
-    FxCreateXlibSurface vkCreateXlibSurfaceKHR{nullptr};
 
     /// Opens the loader. False when the machine has no Vulkan at all.
     bool open() {
@@ -148,7 +130,6 @@ struct FxVulkan {
 #define FX_LOAD(name) name = reinterpret_cast<PFN_##name>(vkGetInstanceProcAddr(from, #name));
         FX_VK_INSTANCE(FX_LOAD)
 #undef FX_LOAD
-        vkCreateXlibSurfaceKHR = reinterpret_cast<FxCreateXlibSurface>(vkGetInstanceProcAddr(from, "vkCreateXlibSurfaceKHR"));
     }
     /// False, with the first missing name, when the device lacks a function.
     bool device(VkDevice from, const char*& missing) {
@@ -157,6 +138,9 @@ struct FxVulkan {
     name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(from, #name)); \
     if (name == nullptr && missing == nullptr) missing = #name;
         FX_VK_DEVICE(FX_LOAD)
+#undef FX_LOAD
+#define FX_LOAD(name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(from, #name));
+        FX_VK_SHARING(FX_LOAD)
 #undef FX_LOAD
         return missing == nullptr;
     }

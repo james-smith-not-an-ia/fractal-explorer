@@ -13,20 +13,21 @@ Explore the fractals of the plane and of space, computed by Vulkan as you move, 
 - **Deep zooms.** The Mandelbrot set and the quadratic Julia sets go down to a magnification of 10²⁷.
 - **Real glass.** The panels blur and bend the moving fractal behind them. They are drawn by the engine, in the frame of the
   fractal, from an interface written in plain HTML, CSS and JavaScript.
-- **One native window.** The interface is [WebFront](https://github.com/BareNative/WebFront)'s, painted off screen and composed
-  by Vulkan. There is no browser window, and no web page to open.
+- **One native window, and the web engine of your system.** The interface is
+  [WebFront](https://github.com/BareNative/WebFront)'s: a transparent page that WebKitGTK draws over the fractal, in a GTK
+  window. No browser is downloaded, shipped or opened.
 - **C++23 modules throughout**, `import std;` included, compiled through
   [cppmcache](https://github.com/ambroise-leclerc/cppmcache).
 
 ## Build
 
-FractalExplorer runs on Linux, under X11 or XWayland, with any Vulkan 1.1 driver. You need:
+FractalExplorer runs on Linux, under Wayland or X11, with any Vulkan 1.1 driver. You need:
 
 - GCC 16.1 or later, CMake 4.2 or later, Ninja;
-- `glslc`, the headers of Vulkan and of X11, and the NSS libraries of Chromium. On Debian and Ubuntu:
+- `glslc`, the headers of Vulkan, and WebKitGTK 6, which draws the interface. On Ubuntu 24.04 or later and Debian 13 or later:
 
 ```sh
-sudo apt install ninja-build glslc libvulkan-dev libx11-dev libnss3
+sudo apt install ninja-build glslc libvulkan-dev pkg-config libwebkitgtk-6.0-dev
 ```
 
 ```sh
@@ -35,8 +36,8 @@ cmake --build build
 build/bin/fractal-explorer
 ```
 
-The first configuration downloads WebFront, the Chromium Embedded Framework (several hundred megabytes) and cppmcache. Set
-`CPM_SOURCE_CACHE` to a folder to keep the sources of the dependencies between builds.
+The first configuration downloads the sources of WebFront and its own dependencies, and cppmcache. Set `CPM_SOURCE_CACHE` to a
+folder to keep them between builds. When WebKitGTK is missing, the configuration stops and says what to install.
 
 | Option of CMake | |
 |---|---|
@@ -62,7 +63,8 @@ The first configuration downloads WebFront, the Chromium Embedded Framework (sev
 A slider is caught anywhere on its row. Shift makes it ten times finer and a double click gives its first value back. The
 coordinates at the lower left can be typed. The interface is in English and in French.
 
-`fractal-explorer --help` lists the options of the command line. This writes a picture and leaves:
+`fractal-explorer --help` lists the options of the command line. This writes a picture and leaves, without a window nor a
+display:
 
 ```sh
 fractal-explorer --open mandelbrot/abyss --no-ui --size 3840x2160 --shot abyss.png
@@ -84,6 +86,9 @@ fractal. The interior of the Mandelbrot set is recognised by its equation, and o
 **Solids are sphere traced** to the size of a pixel, with soft shadows, ambient occlusion and depth of field accumulated over
 the samples.
 
+**Images stay on the graphics card.** The engine hands each one to the window as a DMA-BUF, without a copy, once the window has
+proved that it reads one right. Otherwise the processor copies them, and the program says why when it starts.
+
 **Gestures skip the page.** An input that starts outside the panels goes straight to the engine. A slider sends its newest value
 only, and never leaves a queue behind it.
 
@@ -93,7 +98,7 @@ only, and never leaves a queue behind it.
 |---|---|
 | `src/core` | the module `fractal`: double-double numbers, orbits, catalogue, palettes, scene. No dependency; tested |
 | `src/engine` | the module `fractal.engine`: the Vulkan renderer, and the thread that decides what each frame is made of |
-| `src/app` | the window, and WebFront. Compiled without modules; `Backend.hpp` is its only view of the engine |
+| `src/app` | the window and its page, with WebFront. Compiled without modules; `Backend.hpp` is its only view of the engine |
 | `shaders` | `plane.comp`, `solid.comp`, and the blur and composition of the glass |
 | `ui` | the interface, embedded in the program |
 
@@ -112,7 +117,8 @@ in double-double.
 
 - The engine has been run on Mesa's software driver only, with the Khronos validation layers silent. Reports from graphics cards
   are welcome.
-- The window is implemented for X11 only.
+- The window is implemented for Linux only. WebFront has the equivalent for WKWebView on macOS and WebView2 on Windows; the
+  engine and the host are still to be adapted to them.
 - Perturbation covers z² + c. The other fractals of the plane stop where doubles do, near 10¹³.
 
 ## Licence

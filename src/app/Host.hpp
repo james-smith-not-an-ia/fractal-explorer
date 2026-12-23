@@ -13,7 +13,7 @@ struct Options {
     std::string open{};                ///< "mandelbrot" or "mandelbrot/seahorse".
     std::filesystem::path shot{};      ///< Write the window as a PNG once the image is complete, then leave.
     int samples{0};                    ///< Samples per pixel at most; 0: as many as the image needs.
-    bool page{true};                   ///< False: the fractal alone.
+    bool page{true};                   ///< False: the interface starts hidden; with `shot`, there is no window at all.
     double seconds{0};                 ///< Leave after that long; 0: when the window closes.
 };
 

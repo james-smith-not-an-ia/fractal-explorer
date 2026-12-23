@@ -11,16 +11,30 @@ namespace {
 
 class EngineBackend final : public Backend {
    public:
-    std::string start(void* display, unsigned long window, const std::string& device, std::function<PageFrame()> page) override {
-        if (!page) return explorer.start({display, window}, device, {});
-        return explorer.start({display, window}, device, [source = std::move(page)] {
-            const PageFrame frame = source();
-            return engine::PageImage{{frame.texture, frame.width, frame.height}, frame.number};
+    std::string start(const std::string& device, ShowScene show) override {
+        if (!show) return explorer.start(device, {});
+        return explorer.start(device, [give = std::move(show)](const engine::FinishedImage& image, std::function<void()> released) {
+            return give({image.width, image.height, image.pixels, image.stride, formatOf(image.format), planesOf(image.planes)}, std::move(released));
         });
     }
     void stop() override { explorer.stop(); }
-    void wake() override { explorer.wake(); }
     void resize(std::uint32_t width, std::uint32_t height, double ratio) override { explorer.resize(width, height, static_cast<float>(ratio)); }
+    void redraw() override { explorer.redraw(); }
+
+    std::vector<ImageFormat> sharedFormats(const std::vector<ImageFormat>& accepted) override {
+        std::vector<engine::SharedFormat> asked;
+        for (const auto& format : accepted) asked.push_back({format.fourcc, format.modifier});
+        std::vector<ImageFormat> common;
+        for (const auto& format : explorer.device().sharedFormats(asked)) common.push_back(formatOf(format));
+        return common;
+    }
+    std::string probe(const ImageFormat& format, SceneProbe& made) override {
+        auto probe = explorer.device().probe({format.fourcc, format.modifier});
+        if (!probe) return probe.error();
+        made = {{probe->width, probe->height, nullptr, 0, format, planesOf(probe->planes)}, probe->colour, std::move(probe->released)};
+        return {};
+    }
+    void share(const ImageFormat& format) override { explorer.device().share(engine::SharedFormat{format.fourcc, format.modifier}); }
 
     void pointerDown(double x, double y, int button) override { explorer.pointerDown(x, y, button); }
     void pointerMove(double x, double y) override { explorer.pointerMove(x, y); }
@@ -57,24 +71,28 @@ class EngineBackend final : public Backend {
     std::string status() override { return explorer.status(); }
     void samples(int most) override { explorer.samples(most); }
     bool settled() override { return explorer.settled(); }
-    std::string savePicture(const std::string& path, bool withPage) override {
-        const auto saved = explorer.savePicture(path, withPage);
+    std::string savePicture(const std::string& path) override {
+        const auto saved = explorer.savePicture(path);
         return saved ? std::string{} : saved.error();
     }
-
-    std::string createTexture(std::uint32_t width, std::uint32_t height, std::uint64_t& texture) override {
-        const auto made = explorer.device().createTexture(width, height);
-        if (!made) return made.error();
-        texture = *made;
-        return {};
+    std::string writePicture(const std::string& path, std::uint32_t width, std::uint32_t height, const std::uint8_t* bgra) override {
+        std::vector<std::uint8_t> rgba(bgra, bgra + std::size_t{width} * height * 4);
+        for (std::size_t i = 0; i < rgba.size(); i += 4) {
+            std::swap(rgba[i], rgba[i + 2]);
+            rgba[i + 3] = 255;
+        }
+        const auto written = writePng(path, width, height, rgba);
+        return written ? std::string{} : written.error();
     }
-    std::string upload(std::uint64_t texture, const std::uint8_t* bgra, std::size_t stride, std::uint32_t width, std::uint32_t height) override {
-        const auto done = explorer.device().upload(texture, bgra, stride, width, height);
-        return done ? std::string{} : done.error();
-    }
-    void destroyTexture(std::uint64_t texture) override { explorer.device().destroyTexture(texture); }
 
    private:
+    [[nodiscard]] static ImageFormat formatOf(const engine::SharedFormat& format) { return {format.fourcc, format.modifier}; }
+    [[nodiscard]] static std::vector<ImagePlane> planesOf(std::span<const engine::SharedPlane> planes) {
+        std::vector<ImagePlane> list;
+        for (const auto& plane : planes) list.push_back({plane.descriptor, plane.offset, plane.stride});
+        return list;
+    }
+
     engine::Explorer explorer;
 };
 

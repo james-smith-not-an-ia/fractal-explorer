@@ -1,15 +1,13 @@
 #version 450
 // The image the window shows: the fractal, under each panel of the page the same fractal blurred and bent as thick glass
-// would, and over both the page itself, which is transparent wherever it draws nothing.
+// would. The page itself is drawn over this image by the window, and is transparent wherever it draws nothing.
 layout(set = 0, binding = 0) uniform sampler2D refined;  // the image being refined, at the size of the window
 layout(set = 0, binding = 1) uniform sampler2D draft;    // the image drawn while something moves, smaller
 layout(set = 0, binding = 2) uniform sampler2D blurred;
-layout(set = 0, binding = 3) uniform sampler2D page;     // premultiplied sRGB, as the browser paints it
-layout(std140, set = 0, binding = 4) uniform Compose {
+layout(std140, set = 0, binding = 3) uniform Compose {
     vec4 window;       // size in pixels and its inverse
-    vec4 source;       // the part of the draft that holds an image; rows of `refined` that are drawn; 1 when the page is shown
+    vec4 source;       // the part of the draft that holds an image; rows of `refined` that are drawn
     vec4 counts;       // panels, pixels per CSS pixel, seconds, 1 while the refined image is not complete
-    vec4 pageSize;     // of the page's texture, in pixels
     vec4 panels[48];   // per panel: rectangle; radius, blur, tint, edge; tint colour
 } compose;
 layout(location = 0) out vec4 result;
@@ -59,11 +57,5 @@ void main() {
         colour = mix(colour, glass, clamp(0.5 - distance_, 0.0, 1.0) * shape.w);
     }
     colour += (hash(at + compose.counts.z) - 0.5) / 255.0;
-
-    // The page over it. An image of another size than the window's is shown unscaled, from the top left.
-    if (compose.source.w > 0.5 && at.x < compose.pageSize.x && at.y < compose.pageSize.y) {
-        const vec4 ui = texelFetch(page, ivec2(at), 0);
-        colour = ui.rgb + colour * (1.0 - ui.a);
-    }
     result = vec4(colour, 1.0);
 }

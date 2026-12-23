@@ -1,7 +1,5 @@
 #include "Host.hpp"
 
-#include <webfront/frontend/CEF.hpp>
-
 #include <charconv>
 #include <cstdlib>
 #include <iostream>
@@ -20,7 +18,7 @@ constexpr std::string_view usage = R"(FractalExplorer: explore the fractals of t
   --device <name>              use the Vulkan device whose name contains this
   --shot <file.png>            write the window as a PNG once the image is complete, then leave
   --samples <n>                samples per pixel, at most
-  --no-ui                      show the fractal alone
+  --no-ui                      hide the interface; with --shot, draw without any window
   --seconds <n>                leave after that long
   --ui <folder>                serve the page from this folder (development)
   --version, --help
@@ -67,7 +65,6 @@ fractal::app::Options parse(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
-        webfront::cef::initialize();  // first: the browser's subprocesses are this program started again
         for (int i = 1; i < argc; ++i) {
             const std::string_view argument = argv[i];
             if (argument == "--help" || argument == "-h") {
@@ -80,8 +77,6 @@ int main(int argc, char** argv) {
             }
         }
         return fractal::app::run(parse(argc, argv));
-    } catch (const webfront::cef::CEFSubprocessExit& exit) {
-        return exit.exit_code();
     } catch (const std::invalid_argument& error) {
         std::cerr << "FractalExplorer: " << error.what() << "\n\n" << usage;
         return 2;

@@ -1,10 +1,9 @@
-# The application: the engine in modules, the window and the interface in ordinary units.
+# The application: the engine in modules, the window and its page in an ordinary unit.
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    message(FATAL_ERROR "The window of FractalExplorer is implemented for Linux (X11 or XWayland) for now. The core and its tests build "
+    message(FATAL_ERROR "The window of FractalExplorer is implemented for Linux (Wayland or X11) for now. The core and its tests build "
         "everywhere: -DFRACTAL_BUILD_APP=OFF.")
 endif()
 
-find_package(X11 REQUIRED)
 find_program(FRACTAL_GLSLC glslc HINTS "$ENV{VULKAN_SDK}/bin" REQUIRED)
 
 # The headers of Vulkan only: the loader is opened when the program starts (engine/VulkanApi.hpp).
@@ -14,14 +13,25 @@ if(NOT FRACTAL_VULKAN_HEADERS)
     set(FRACTAL_VULKAN_HEADERS "${VulkanHeaders_SOURCE_DIR}/include" CACHE PATH "The headers of Vulkan" FORCE)
 endif()
 
-# WebFront, with the windowless browser view that paints the page into the engine's frame.
+# WebFront, with the web engine of the system: nothing of a browser is downloaded, whatever is missing.
 # -DCPM_WebFront_SOURCE=/path/to/WebFront builds against a local checkout.
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(FRACTAL_WEBKITGTK QUIET webkitgtk-6.0)
+endif()
+if(NOT FRACTAL_WEBKITGTK_FOUND)
+    message(FATAL_ERROR "The interface is drawn by WebKitGTK 6, the web engine of the system, which was not found. Install it:\n"
+        "  Ubuntu, Debian:  sudo apt install pkg-config libwebkitgtk-6.0-dev\n"
+        "  Fedora:          sudo dnf install pkgconf-pkg-config webkitgtk6.0-devel\n"
+        "  Arch Linux:      sudo pacman -S pkgconf webkitgtk-6.0\n"
+        "The core and its tests do not need it: -DFRACTAL_BUILD_APP=OFF.")
+endif()
 set(FRACTAL_WEBFRONT_TAG 5417b64bb504bf804446577d80a2eaa4d48364f9 CACHE STRING "Commit or tag of WebFront")
 CPMAddPackage(
     NAME WebFront
     GITHUB_REPOSITORY BareNative/WebFront
     GIT_TAG ${FRACTAL_WEBFRONT_TAG}
-    OPTIONS "WEBFRONT_EMBED_CEF ON" "WEBFRONT_BUILD_EXAMPLES OFF")
+    OPTIONS "WEBFRONT_EMBED_WEBKITGTK ON" "WEBFRONT_BUILD_EXAMPLES OFF")
 
 # The shaders, compiled to SPIR-V and put in the program as arrays of words.
 set(shader_sources ${PROJECT_SOURCE_DIR}/shaders)
@@ -67,15 +77,9 @@ target_link_libraries(fractal_engine PUBLIC FractalExplorer::core Threads::Threa
 # Vulkan's structures are filled by naming the members that are not zero.
 target_compile_options(fractal_engine PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-Wno-missing-field-initializers>)
 
-# The window, without WebFront nor the engine.
-add_library(fractal_window STATIC app/WindowX11.cpp)
-target_include_directories(fractal_window SYSTEM PRIVATE ${X11_INCLUDE_DIR})
-target_link_libraries(fractal_window PRIVATE fractal_warnings ${X11_X11_LIB})
-target_compile_options(fractal_window PRIVATE -Wno-old-style-cast)  # Xlib's macros
-
 add_executable(fractal-explorer app/main.cpp app/Host.cpp)
 target_compile_definitions(fractal-explorer PRIVATE FRACTAL_VERSION="${PROJECT_VERSION}")
-target_link_libraries(fractal-explorer PRIVATE WebFront::WebFront fractal_engine fractal_window)
+target_link_libraries(fractal-explorer PRIVATE WebFront::WebFront fractal_engine)
 webfront_embed_directory(fractal-explorer ${PROJECT_SOURCE_DIR}/ui CLASS ExplorerUI NAMESPACE fractal::app EXCLUDE "(^|/)[.]")
 webfront_link_graphics(fractal-explorer)
 webfront_setup_frontends_for_target(fractal-explorer)

@@ -37,7 +37,9 @@ jobs:
   application:
     name: Application, drawn by a software Vulkan
     runs-on: ubuntu-latest
-    container: gcc:16.1.0
+    container:
+      image: gcc:16.1.0
+      options: --privileged  # the sandbox of WebKit, and /dev/udmabuf, which lets the software driver share its images
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -48,19 +50,30 @@ jobs:
       - name: Install the tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ninja-build git glslc libvulkan-dev libx11-dev libnss3 libgtk-3-0t64 libgbm1 libasound2t64 \
-            mesa-vulkan-drivers xvfb xauth
+          apt-get install -y --no-install-recommends ninja-build git glslc libvulkan-dev pkg-config libwebkitgtk-6.0-dev \
+            mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core dbus xvfb xauth weston
           curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz" | tar xz -C /opt
           echo "/opt/cmake-${CMAKE_VERSION}-linux-x86_64/bin" >> "$GITHUB_PATH"
       - run: cmake -S . -B build -G Ninja
       - run: cmake --build build --target fractal-explorer
+      - name: No browser was downloaded
+        run: test -z "$(find / -xdev -name 'libcef*' -print -quit)"
       - name: Draw a plane fractal, a deep one and a solid
         run: |
           mkdir pictures
           for place in mandelbrot/seahorse mandelbrot/abyss mandelbulb; do
-            xvfb-run -a -s "-screen 0 1280x800x24" build/bin/fractal-explorer --no-ui --samples 1 --size 480x320 \
-              --open "$place" --shot "pictures/$(echo "$place" | tr / -).png"
+            build/bin/fractal-explorer --no-ui --samples 1 --size 480x320 --open "$place" --shot "pictures/$(echo "$place" | tr / -).png"
           done
+      - name: Show the window under X11
+        run: |
+          timeout 240 xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- \
+            build/bin/fractal-explorer --samples 1 --size 1200x760 --open mandelbrot/seahorse --shot pictures/window-x11.png
+      - name: Show the window under Wayland
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)" WAYLAND_DISPLAY=fractal
+          weston --backend=headless --width=1280 --height=800 --socket=fractal --idle-time=0 > weston.log 2>&1 &
+          for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/fractal" ] && break; sleep 0.2; done
+          timeout 240 dbus-run-session -- build/bin/fractal-explorer --samples 1 --size 1200x760 --open mandelbulb --shot pictures/window-wayland.png
       - uses: actions/upload-artifact@v4
         with:
           name: pictures

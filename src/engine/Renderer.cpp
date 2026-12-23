@@ -2,6 +2,10 @@ module;
 #include "VulkanApi.hpp"
 
 #include "Shaders.hpp"
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 module fractal.engine;
 
 import std;
@@ -12,6 +16,7 @@ namespace fractal::engine {
 namespace {
 
 constexpr VkFormat sceneFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+constexpr VkFormat shownFormat = VK_FORMAT_B8G8R8A8_UNORM;  // as windows take images; the colours are encoded by the shader
 constexpr std::size_t maxPanels = 16;
 
 struct Image {
@@ -28,12 +33,31 @@ struct Buffer {
     VkDeviceSize size{0};
 };
 
+/// An image whose memory another process, or another device, reads as a DMA-BUF.
+struct SharedImage {
+    Image image{};
+    VkFramebuffer framebuffer{VK_NULL_HANDLE};
+    SharedFormat format{};
+    int descriptor{-1};
+    std::vector<SharedPlane> planes;
+    std::shared_ptr<std::atomic<bool>> read = std::make_shared<std::atomic<bool>>(false);  // by whoever was given it
+};
+
+/// Told when a shared image comes back. It outlives the engine: an image may be released after it.
+struct Returns {
+    std::mutex mutex;
+    std::condition_variable changed;
+};
+
+// The DRM names of blue, green, red, alpha in memory, and of the same without a meaning for alpha.
+constexpr std::uint32_t fourccArgb = 0x34325241, fourccXrgb = 0x34325258;
+constexpr std::size_t maxShared = 4;
+
 /// The block of shaders/compose.frag.
 struct ComposeBlock {
     std::array<float, 4> window{};
     std::array<float, 4> source{};
     std::array<float, 4> counts{};
-    std::array<float, 4> pageSize{};
     std::array<std::array<float, 4>, maxPanels * 3> panels{};
 };
 
@@ -56,7 +80,6 @@ inline constexpr std::uint64_t patience = 60'000'000'000ULL;
 struct Renderer::Impl {
     FxVulkan vk;
     VkInstance instance{VK_NULL_HANDLE};
-    VkSurfaceKHR surface{VK_NULL_HANDLE};
     VkPhysicalDevice physical{VK_NULL_HANDLE};
     VkDevice device{VK_NULL_HANDLE};
     VkQueue queue{VK_NULL_HANDLE};
@@ -68,23 +91,16 @@ struct Renderer::Impl {
     double tick{0};                     // milliseconds per unit of it; 0 when the device has no clock
 
     std::mutex queueMutex;   // the queue takes one submission at a time
-    std::mutex uploadMutex;  // the upload pool, its staging buffer and the textures of the page
+    std::mutex uploadMutex;  // the upload pool and its staging buffer
     VkCommandPool framePool{VK_NULL_HANDLE}, uploadPool{VK_NULL_HANDLE};
     VkCommandBuffer frameCommands{VK_NULL_HANDLE}, uploadCommands{VK_NULL_HANDLE};
     VkFence frameFence{VK_NULL_HANDLE}, uploadFence{VK_NULL_HANDLE};
-    VkSemaphore acquired{VK_NULL_HANDLE};
-    std::vector<VkSemaphore> rendered;  // one per image of the swapchain: the presentation of an image keeps its own
 
-    VkSwapchainKHR swapchain{VK_NULL_HANDLE};
-    VkFormat swapFormat{VK_FORMAT_B8G8R8A8_UNORM};
-    std::vector<VkImage> swapImages;
-    std::vector<VkImageView> swapViews;
-    std::vector<VkFramebuffer> framebuffers;
     std::uint32_t width{0}, height{0};
     std::uint32_t wantedWidth{0}, wantedHeight{0};
     std::atomic<bool> stale{true};
 
-    VkRenderPass presentPass{VK_NULL_HANDLE}, picturePass{VK_NULL_HANDLE};
+    VkRenderPass sharedPass{VK_NULL_HANDLE}, picturePass{VK_NULL_HANDLE};
     VkSampler linear{VK_NULL_HANDLE}, loop{VK_NULL_HANDLE};
     VkDescriptorPool pool{VK_NULL_HANDLE};
     VkDescriptorSetLayout fractalLayout{VK_NULL_HANDLE}, blurLayout{VK_NULL_HANDLE}, composeLayout{VK_NULL_HANDLE};
@@ -97,25 +113,33 @@ struct Renderer::Impl {
     std::array<VkDescriptorSet, 5> blurSets{};
     VkDescriptorSet composeSet{VK_NULL_HANDLE};
 
-    Image refined, draft, half, quarter, eighth, glass, palette, blank, pictureImage;
+    Image refined, draft, half, quarter, eighth, glass, palette, pictureImage;
     VkFramebuffer pictureFramebuffer{VK_NULL_HANDLE};
     std::array<Buffer, 2> frameBlocks{};
     Buffer composeBlock, staging, readback;
     std::array<Buffer, 2> linearSteps{};      // the linear steps along the reference orbit, for each of the two
     std::array<Buffer, 2> references{};  // of the draft, in floats; of the refined image, in doubles where there are some
-    std::uint64_t shownPage{~0ULL};
-
-    std::map<std::uint64_t, Image> textures;
-    std::uint64_t nextTexture{1};
+    // Each finished image is given to `show`.
+    ShowImage show;
+    bool canShare{false}, foreignQueue{false};
+    std::mutex sharedMutex;  // what follows
+    std::optional<SharedFormat> sharing;
+    std::vector<std::unique_ptr<SharedImage>> sharedImages;   // of the size and format of now
+    std::vector<std::unique_ptr<SharedImage>> formerImages;  // of another, while they are still read
+    std::shared_ptr<Returns> returns = std::make_shared<Returns>();
 
     ~Impl() { release(); }
 
     // ---------------------------------------------------------------- resources
 
-    [[nodiscard]] std::uint32_t memoryType(std::uint32_t allowed, VkMemoryPropertyFlags wanted) const {
+    [[nodiscard]] std::optional<std::uint32_t> findMemory(std::uint32_t allowed, VkMemoryPropertyFlags wanted) const {
         for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i)
             if ((allowed & (1U << i)) != 0U && (memory.memoryTypes[i].propertyFlags & wanted) == wanted) return i;
-        return 0;
+        return std::nullopt;
+    }
+    /// The first kind of memory that has what is wanted, else the first that is allowed.
+    [[nodiscard]] std::uint32_t memoryType(std::uint32_t allowed, VkMemoryPropertyFlags wanted) const {
+        return findMemory(allowed, wanted).value_or(static_cast<std::uint32_t>(std::countr_zero(allowed)));
     }
 
     [[nodiscard]] std::expected<Image, std::string> makeImage(std::uint32_t w, std::uint32_t h, VkFormat format, VkImageUsageFlags usage) {
@@ -161,16 +185,19 @@ struct Renderer::Impl {
         image = {};
     }
 
+    /// Memory the processor sees. What it reads back is wanted in its cache: elsewhere each read would go to the device.
     [[nodiscard]] std::expected<Buffer, std::string> makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage) {
         Buffer made{.size = size};
         const VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
         if (const auto r = vk.vkCreateBuffer(device, &info, nullptr, &made.buffer); r != VK_SUCCESS) return std::unexpected(failed("vkCreateBuffer", r));
         VkMemoryRequirements needs{};
         vk.vkGetBufferMemoryRequirements(device, made.buffer, &needs);
-        const VkMemoryAllocateInfo allocation{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = needs.size,
-            .memoryTypeIndex = memoryType(needs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+        constexpr VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        std::optional<std::uint32_t> kind;
+        if (usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT) kind = findMemory(needs.memoryTypeBits, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        const VkMemoryAllocateInfo allocation{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                              .allocationSize = needs.size,
+                                              .memoryTypeIndex = kind ? *kind : memoryType(needs.memoryTypeBits, visible)};
         if (const auto r = vk.vkAllocateMemory(device, &allocation, nullptr, &made.memory); r != VK_SUCCESS) {
             destroy(made);
             return std::unexpected(failed("vkAllocateMemory", r));
@@ -247,30 +274,235 @@ struct Renderer::Impl {
         });
     }
 
+    // ---------------------------------------------------------------- shared images
+
+    /// The layouts in which this device draws images it can share, with the number of planes of each.
+    [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint32_t>> modifiers() const {
+        VkDrmFormatModifierPropertiesListEXT list{.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT};
+        VkFormatProperties2 properties{.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &list};
+        vk.vkGetPhysicalDeviceFormatProperties2(physical, VK_FORMAT_B8G8R8A8_UNORM, &properties);
+        std::vector<VkDrmFormatModifierPropertiesEXT> entries(list.drmFormatModifierCount);
+        list.pDrmFormatModifierProperties = entries.data();
+        vk.vkGetPhysicalDeviceFormatProperties2(physical, VK_FORMAT_B8G8R8A8_UNORM, &properties);
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> usable;
+        for (const auto& entry : entries) {
+            if ((entry.drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) == 0 || entry.drmFormatModifierPlaneCount > 4) continue;
+            const VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+                                                                         .drmFormatModifier = entry.drmFormatModifier,
+                                                                         .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+            const VkPhysicalDeviceExternalImageFormatInfo external{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+                                                                   .pNext = &modifier,
+                                                                   .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+            const VkPhysicalDeviceImageFormatInfo2 info{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                                                        .pNext = &external,
+                                                        .format = VK_FORMAT_B8G8R8A8_UNORM,
+                                                        .type = VK_IMAGE_TYPE_2D,
+                                                        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                                                        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+            VkExternalImageFormatProperties shares{.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+            VkImageFormatProperties2 image{.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &shares};
+            if (vk.vkGetPhysicalDeviceImageFormatProperties2(physical, &info, &image) == VK_SUCCESS &&
+                (shares.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0)
+                usable.emplace_back(entry.drmFormatModifier, entry.drmFormatModifierPlaneCount);
+        }
+        return usable;
+    }
+
+    [[nodiscard]] std::expected<std::unique_ptr<SharedImage>, std::string> makeShared(std::uint32_t w, std::uint32_t h, const SharedFormat& format, VkRenderPass pass) {
+        const auto known = modifiers();
+        const auto layout = std::ranges::find(known, format.modifier, &std::pair<std::uint64_t, std::uint32_t>::first);
+        if (layout == known.end()) return std::unexpected("the device does not share images of this layout");
+        auto made = std::make_unique<SharedImage>();
+        made->format = format;
+        made->image.width = w;
+        made->image.height = h;
+        const auto give = [&](std::string_view what, VkResult result) {
+            destroy(*made);
+            return std::unexpected(failed(what, result));
+        };
+        const VkImageDrmFormatModifierListCreateInfoEXT list{.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+                                                             .drmFormatModifierCount = 1,
+                                                             .pDrmFormatModifiers = &format.modifier};
+        const VkExternalMemoryImageCreateInfo external{
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .pNext = &list, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        const VkImageCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                     .pNext = &external,
+                                     .imageType = VK_IMAGE_TYPE_2D,
+                                     .format = VK_FORMAT_B8G8R8A8_UNORM,
+                                     .extent = {w, h, 1},
+                                     .mipLevels = 1,
+                                     .arrayLayers = 1,
+                                     .samples = VK_SAMPLE_COUNT_1_BIT,
+                                     .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                                     .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                     .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                                     .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        if (const auto r = vk.vkCreateImage(device, &info, nullptr, &made->image.image); r != VK_SUCCESS) return give("vkCreateImage (shared)", r);
+        VkMemoryRequirements needs{};
+        vk.vkGetImageMemoryRequirements(device, made->image.image, &needs);
+        const VkMemoryDedicatedAllocateInfo dedicated{.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = made->image.image};
+        const VkExportMemoryAllocateInfo exported{
+            .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, .pNext = &dedicated, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        const VkMemoryAllocateInfo allocation{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                              .pNext = &exported,
+                                              .allocationSize = needs.size,
+                                              .memoryTypeIndex = memoryType(needs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+        if (const auto r = vk.vkAllocateMemory(device, &allocation, nullptr, &made->image.memory); r != VK_SUCCESS) return give("vkAllocateMemory (shared)", r);
+        if (const auto r = vk.vkBindImageMemory(device, made->image.image, made->image.memory, 0); r != VK_SUCCESS) return give("vkBindImageMemory (shared)", r);
+        const VkMemoryGetFdInfoKHR get{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .memory = made->image.memory, .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        if (const auto r = vk.vkGetMemoryFdKHR(device, &get, &made->descriptor); r != VK_SUCCESS) return give("vkGetMemoryFdKHR", r);
+        for (std::uint32_t plane = 0; plane < layout->second; ++plane) {
+            const VkImageSubresource where{static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT << plane), 0, 0};
+            VkSubresourceLayout place{};
+            vk.vkGetImageSubresourceLayout(device, made->image.image, &where, &place);
+            made->planes.push_back({made->descriptor, static_cast<std::uint32_t>(place.offset), static_cast<std::uint32_t>(place.rowPitch)});
+        }
+        const VkImageViewCreateInfo view{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                         .image = made->image.image,
+                                         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                         .format = VK_FORMAT_B8G8R8A8_UNORM,
+                                         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        if (const auto r = vk.vkCreateImageView(device, &view, nullptr, &made->image.view); r != VK_SUCCESS) return give("vkCreateImageView (shared)", r);
+        const VkFramebufferCreateInfo frame{.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                                            .renderPass = pass,
+                                            .attachmentCount = 1,
+                                            .pAttachments = &made->image.view,
+                                            .width = w,
+                                            .height = h,
+                                            .layers = 1};
+        if (const auto r = vk.vkCreateFramebuffer(device, &frame, nullptr, &made->framebuffer); r != VK_SUCCESS) return give("vkCreateFramebuffer (shared)", r);
+        return made;
+    }
+
+    void destroy(SharedImage& shared) {
+        if (shared.framebuffer != VK_NULL_HANDLE) vk.vkDestroyFramebuffer(device, shared.framebuffer, nullptr);
+        shared.framebuffer = VK_NULL_HANDLE;
+        destroy(shared.image);
+#if !defined(_WIN32)
+        if (shared.descriptor >= 0) ::close(shared.descriptor);
+#endif
+        shared.descriptor = -1;
+    }
+
+    /// Destroys the former images that nobody reads any more. The caller holds sharedMutex.
+    void sweep() {
+        std::erase_if(formerImages, [&](const std::unique_ptr<SharedImage>& former) {
+            if (*former->read) return false;
+            destroy(*former);
+            return true;
+        });
+    }
+    /// The images of now become former ones. The caller holds sharedMutex, and the device draws into none of them.
+    void retireShared() {
+        std::ranges::move(sharedImages, std::back_inserter(formerImages));
+        sharedImages.clear();
+        sweep();
+    }
+
+    /// Runs once the image is no longer read: from any thread, and maybe after the engine is gone.
+    [[nodiscard]] std::function<void()> giveBack(const SharedImage& shared) const {
+        return [read = shared.read, back = returns] {
+            {
+                const std::scoped_lock lock{back->mutex};
+                *read = false;
+            }
+            back->changed.notify_all();
+        };
+    }
+
+    /// An image nobody reads, of the size of now. Null when all of them are still read after a moment. When the device
+    /// refuses to make one, sharing ends: the images are copied from then on.
+    [[nodiscard]] SharedImage* freeShared() {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds{50};
+        for (;;) {
+            {
+                const std::scoped_lock lock{sharedMutex};
+                if (!sharing) return nullptr;
+                sweep();
+                for (const auto& shared : sharedImages)
+                    if (!*shared->read) return shared.get();
+                if (sharedImages.size() < maxShared) {
+                    auto made = makeShared(width, height, *sharing, sharedPass);
+                    if (made) return sharedImages.emplace_back(std::move(*made)).get();
+                    if (sharedImages.empty()) {
+                        sharing.reset();
+                        return nullptr;
+                    }
+                }
+            }
+            std::unique_lock lock{returns->mutex};
+            const auto back = [&] { return std::ranges::any_of(sharedImages, [](const auto& shared) { return !shared->read->load(); }); };
+            if (!returns->changed.wait_until(lock, limit, back)) return nullptr;
+        }
+    }
+
+    /// Leaves an image that was just drawn to whoever reads it, which is not of this Vulkan.
+    void handOver(VkCommandBuffer commands, VkImage image) {
+        const VkImageMemoryBarrier barrier{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                           .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                                           .dstAccessMask = 0,
+                                           .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                           .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                           .srcQueueFamilyIndex = foreignQueue ? family : VK_QUEUE_FAMILY_IGNORED,
+                                           .dstQueueFamilyIndex = foreignQueue ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED,
+                                           .image = image,
+                                           .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        vk.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    }
+
+    [[nodiscard]] std::expected<SharedProbe, std::string> probe(const SharedFormat& format) {
+        if (!canShare) return std::unexpected("the device shares no image");
+        constexpr std::uint32_t side = 64;
+        VkRenderPass pass = VK_NULL_HANDLE;
+        if (const auto r = makePass(VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_CLEAR, pass); r != VK_SUCCESS) return std::unexpected(failed("vkCreateRenderPass", r));
+        auto made = makeShared(side, side, format, pass);
+        if (!made) {
+            vk.vkDestroyRenderPass(device, pass, nullptr);
+            return std::unexpected(made.error());
+        }
+        SharedImage& shared = **made;
+        auto drawn = [&] {
+            const std::scoped_lock lock{uploadMutex};
+            return immediately([&](VkCommandBuffer commands) {
+                const VkClearValue colour{.color = {.float32 = {224.0F / 255.0F, 144.0F / 255.0F, 48.0F / 255.0F, 1.0F}}};
+                const VkRenderPassBeginInfo info{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                                 .renderPass = pass,
+                                                 .framebuffer = shared.framebuffer,
+                                                 .renderArea = {{0, 0}, {side, side}},
+                                                 .clearValueCount = 1,
+                                                 .pClearValues = &colour};
+                vk.vkCmdBeginRenderPass(commands, &info, VK_SUBPASS_CONTENTS_INLINE);
+                vk.vkCmdEndRenderPass(commands);
+                handOver(commands, shared.image.image);
+            });
+        }();
+        vk.vkDestroyRenderPass(device, pass, nullptr);
+        if (!drawn) {
+            destroy(shared);
+            return std::unexpected(drawn.error());
+        }
+        *shared.read = true;
+        SharedProbe result{side, side, format, shared.planes, 0xffe09030U, giveBack(shared)};
+        const std::scoped_lock lock{sharedMutex};
+        formerImages.push_back(std::move(*made));
+        return result;
+    }
+
     // ---------------------------------------------------------------- start
 
-    [[nodiscard]] std::string start(const NativeWindow& window, std::string_view preferred) {
+    [[nodiscard]] std::string start(std::string_view preferred) {
         if (!vk.open()) return "no Vulkan loader on this machine (libvulkan.so.1)";
-        const std::array extensions{"VK_KHR_surface", "VK_KHR_xlib_surface"};
         const VkApplicationInfo application{.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                                             .pApplicationName = "FractalExplorer",
                                             .applicationVersion = 1,
                                             .pEngineName = "FractalExplorer",
                                             .apiVersion = VK_API_VERSION_1_1};
         const VkInstanceCreateInfo create{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-                                          .pApplicationInfo = &application,
-                                          .enabledExtensionCount = static_cast<std::uint32_t>(extensions.size()),
-                                          .ppEnabledExtensionNames = extensions.data()};
+                                          .pApplicationInfo = &application};
         if (const auto r = vk.vkCreateInstance(&create, nullptr, &instance); r != VK_SUCCESS)
-            return failed("vkCreateInstance (Vulkan 1.1 with VK_KHR_xlib_surface)", r);
+            return failed("vkCreateInstance (Vulkan 1.1)", r);
         vk.instance(instance);
-        if (vk.vkCreateXlibSurfaceKHR == nullptr) return "this Vulkan has no X11 surfaces";
-        const FxXlibSurfaceCreateInfo surfaceInfo{.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR,
-                                                  .pNext = nullptr,
-                                                  .flags = 0,
-                                                  .dpy = static_cast<_XDisplay*>(window.display),
-                                                  .window = window.window};
-        if (const auto r = vk.vkCreateXlibSurfaceKHR(instance, &surfaceInfo, nullptr, &surface); r != VK_SUCCESS) return failed("vkCreateXlibSurfaceKHR", r);
 
         // The device: the one asked for by name, else a discrete card, an integrated one, a virtual one, a software one.
         std::uint32_t count = 0;
@@ -286,10 +518,8 @@ struct Renderer::Impl {
             std::vector<VkQueueFamilyProperties> queues(families);
             vk.vkGetPhysicalDeviceQueueFamilyProperties(candidate, &families, queues.data());
             for (std::uint32_t i = 0; i < families; ++i) {
-                VkBool32 presents = VK_FALSE;
-                vk.vkGetPhysicalDeviceSurfaceSupportKHR(candidate, i, surface, &presents);
                 const VkQueueFlags wanted = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
-                if (presents == VK_FALSE || (queues[i].queueFlags & wanted) != wanted) continue;
+                if ((queues[i].queueFlags & wanted) != wanted) continue;
                 int score = 1;
                 switch (properties.deviceType) {
                     case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: score = 5; break;
@@ -310,7 +540,7 @@ struct Renderer::Impl {
                 break;
             }
         }
-        if (physical == VK_NULL_HANDLE) return "no Vulkan device can both compute and present into this window";
+        if (physical == VK_NULL_HANDLE) return "no Vulkan device can both compute and draw";
         vk.vkGetPhysicalDeviceMemoryProperties(physical, &memory);
         VkPhysicalDeviceFeatures has{};
         vk.vkGetPhysicalDeviceFeatures(physical, &has);
@@ -320,7 +550,24 @@ struct Renderer::Impl {
         const VkDeviceQueueCreateInfo queueInfo{
             .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
         const VkPhysicalDeviceFeatures features{.shaderFloat64 = doubles ? VK_TRUE : VK_FALSE};
-        const std::array deviceExtensions{"VK_KHR_swapchain"};
+        // What it takes to share the images with the window without copying them. All of it, or nothing.
+        std::vector<const char*> deviceExtensions;
+        std::uint32_t offers = 0;
+        vk.vkEnumerateDeviceExtensionProperties(physical, nullptr, &offers, nullptr);
+        std::vector<VkExtensionProperties> known(offers);
+        vk.vkEnumerateDeviceExtensionProperties(physical, nullptr, &offers, known.data());
+        const auto extends = [&](std::string_view wanted) {
+            return std::ranges::any_of(known, [&](const VkExtensionProperties& extension) { return wanted == extension.extensionName; });
+        };
+        constexpr std::array needed{"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier"};
+        canShare = std::ranges::all_of(needed, extends);
+        if (canShare) {
+            deviceExtensions.assign(needed.begin(), needed.end());
+            // Part of Vulkan 1.2, which the modifiers build upon.
+            if (extends("VK_KHR_image_format_list")) deviceExtensions.push_back("VK_KHR_image_format_list");
+            foreignQueue = extends("VK_EXT_queue_family_foreign");
+            if (foreignQueue) deviceExtensions.push_back("VK_EXT_queue_family_foreign");
+        }
         const VkDeviceCreateInfo deviceInfo{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                                             .queueCreateInfoCount = 1,
                                             .pQueueCreateInfos = &queueInfo,
@@ -329,6 +576,7 @@ struct Renderer::Impl {
                                             .pEnabledFeatures = &features};
         if (const auto r = vk.vkCreateDevice(physical, &deviceInfo, nullptr, &device); r != VK_SUCCESS) return failed("vkCreateDevice", r);
         if (const char* missing = nullptr; !vk.device(device, missing)) return std::format("the device lacks {}", missing);
+        canShare = canShare && vk.vkGetMemoryFdKHR != nullptr;
         vk.vkGetDeviceQueue(device, family, 0, &queue);
 
         const VkCommandPoolCreateInfo poolInfo{
@@ -343,65 +591,54 @@ struct Renderer::Impl {
         const VkFenceCreateInfo fence{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
         vk.vkCreateFence(device, &fence, nullptr, &frameFence);
         vk.vkCreateFence(device, &fence, nullptr, &uploadFence);
-        const VkSemaphoreCreateInfo semaphore{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        vk.vkCreateSemaphore(device, &semaphore, nullptr, &acquired);
 
         const VkQueryPoolCreateInfo queries{.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
         if (tick > 0.0 && vk.vkCreateQueryPool(device, &queries, nullptr, &clock) != VK_SUCCESS) tick = 0.0;
 
-        // The format the window takes: eight bits per channel, not converted, since the page's pixels are sRGB already.
-        std::uint32_t formats = 0;
-        vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &formats, nullptr);
-        std::vector<VkSurfaceFormatKHR> offered(formats);
-        vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &formats, offered.data());
-        if (offered.empty()) return "the window offers no format";
-        swapFormat = offered[0].format;
-        for (const auto& format : offered)
-            if (format.format == VK_FORMAT_B8G8R8A8_UNORM || format.format == VK_FORMAT_R8G8B8A8_UNORM) {
-                swapFormat = format.format;
-                break;
-            }
         if (auto why = fixtures(); !why) return why.error();
         return {};
     }
 
+    /// A pass that draws one image and leaves it in the layout `last`.
+    [[nodiscard]] VkResult makePass(VkImageLayout last, VkAttachmentLoadOp load, VkRenderPass& made) {
+        const VkAttachmentDescription colour{.format = shownFormat,
+                                             .samples = VK_SAMPLE_COUNT_1_BIT,
+                                             .loadOp = load,
+                                             .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                             .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                             .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                             .finalLayout = last};
+        const VkAttachmentReference reference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        const VkSubpassDescription subpass{.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &reference};
+        // After it, the image is read back.
+        const std::array<VkSubpassDependency, 2> dependencies{{{.srcSubpass = VK_SUBPASS_EXTERNAL,
+                                                                .dstSubpass = 0,
+                                                                .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                                                .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                                                .srcAccessMask = 0,
+                                                                .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT},
+                                                               {.srcSubpass = 0,
+                                                                .dstSubpass = VK_SUBPASS_EXTERNAL,
+                                                                .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                                                .dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                                                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT}}};
+        const VkRenderPassCreateInfo info{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+                                          .attachmentCount = 1,
+                                          .pAttachments = &colour,
+                                          .subpassCount = 1,
+                                          .pSubpasses = &subpass,
+                                          .dependencyCount = static_cast<std::uint32_t>(dependencies.size()),
+                                          .pDependencies = dependencies.data()};
+        return vk.vkCreateRenderPass(device, &info, nullptr, &made);
+    }
+
     /// What does not depend on the size of the window.
     [[nodiscard]] std::expected<void, std::string> fixtures() {
-        const auto pass = [&](VkImageLayout last, VkRenderPass& made) {
-            const VkAttachmentDescription colour{.format = swapFormat,
-                                                 .samples = VK_SAMPLE_COUNT_1_BIT,
-                                                 .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                                                 .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                                                 .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                                                 .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-                                                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-                                                 .finalLayout = last};
-            const VkAttachmentReference reference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-            const VkSubpassDescription subpass{.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &reference};
-            // Before: the image is acquired. After: a picture is read back once it is drawn.
-            const std::array<VkSubpassDependency, 2> dependencies{{{.srcSubpass = VK_SUBPASS_EXTERNAL,
-                                                                    .dstSubpass = 0,
-                                                                    .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                                                    .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                                                    .srcAccessMask = 0,
-                                                                    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT},
-                                                                   {.srcSubpass = 0,
-                                                                    .dstSubpass = VK_SUBPASS_EXTERNAL,
-                                                                    .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                                                    .dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                                                    .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                                                                    .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT}}};
-            const VkRenderPassCreateInfo info{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-                                              .attachmentCount = 1,
-                                              .pAttachments = &colour,
-                                              .subpassCount = 1,
-                                              .pSubpasses = &subpass,
-                                              .dependencyCount = static_cast<std::uint32_t>(dependencies.size()),
-                                              .pDependencies = dependencies.data()};
-            return vk.vkCreateRenderPass(device, &info, nullptr, &made);
-        };
-        if (const auto r = pass(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, presentPass); r != VK_SUCCESS) return std::unexpected(failed("vkCreateRenderPass", r));
-        if (const auto r = pass(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, picturePass); r != VK_SUCCESS) return std::unexpected(failed("vkCreateRenderPass", r));
+        if (const auto r = makePass(VK_IMAGE_LAYOUT_GENERAL, VK_ATTACHMENT_LOAD_OP_DONT_CARE, sharedPass); r != VK_SUCCESS) return std::unexpected(failed("vkCreateRenderPass", r));
+        if (const auto r = makePass(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ATTACHMENT_LOAD_OP_DONT_CARE, picturePass); r != VK_SUCCESS)
+            return std::unexpected(failed("vkCreateRenderPass", r));
 
         VkSamplerCreateInfo sampler{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
                                     .magFilter = VK_FILTER_LINEAR,
@@ -427,11 +664,10 @@ struct Renderer::Impl {
                                                                            {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, compute, nullptr}}};
         const std::array<VkDescriptorSetLayoutBinding, 2> blurBindings{
             {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, compute, nullptr}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, compute, nullptr}}};
-        const std::array<VkDescriptorSetLayoutBinding, 5> composeBindings{{{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, fragment, nullptr},
+        const std::array<VkDescriptorSetLayoutBinding, 4> composeBindings{{{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, fragment, nullptr},
                                                                            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, fragment, nullptr},
                                                                            {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, fragment, nullptr},
-                                                                           {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, fragment, nullptr},
-                                                                           {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, fragment, nullptr}}};
+                                                                           {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, fragment, nullptr}}};
         layout(fractalBindings, fractalLayout);
         layout(blurBindings, blurLayout);
         layout(composeBindings, composeLayout);
@@ -506,7 +742,7 @@ struct Renderer::Impl {
                                                     .pColorBlendState = &blend,
                                                     .pDynamicState = &dynamic,
                                                     .layout = composePipelineLayout,
-                                                    .renderPass = presentPass,
+                                                    .renderPass = sharedPass,
                                                     .subpass = 0};
             const auto r = vk.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &compose);
             vk.vkDestroyShaderModule(device, vertex, nullptr);
@@ -544,37 +780,38 @@ struct Renderer::Impl {
             for (auto& reference : *pair)
                 if (auto grown = grow(reference, 4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT); !grown) return grown;
 
-        // The palette, grey until the scene gives one, and a transparent pixel for when there is no page.
+        // The palette, grey until the scene gives one.
         const std::scoped_lock lock{uploadMutex};
         auto table = makeImage(paletteSize, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         if (!table) return std::unexpected(table.error());
         palette = *table;
         std::array<std::uint8_t, paletteSize * 4> grey{};
         for (std::size_t i = 0; i < paletteSize; ++i) grey[i * 4] = grey[i * 4 + 1] = grey[i * 4 + 2] = static_cast<std::uint8_t>(i), grey[i * 4 + 3] = 255;
-        if (auto filled = fill(palette, grey.data(), paletteSize * 4, VK_IMAGE_LAYOUT_UNDEFINED); !filled) return filled;
-        auto nothing = makeImage(1, 1, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-        if (!nothing) return std::unexpected(nothing.error());
-        blank = *nothing;
-        const std::array<std::uint8_t, 4> transparent{};
-        return fill(blank, transparent.data(), 4, VK_IMAGE_LAYOUT_UNDEFINED);
+        return fill(palette, grey.data(), paletteSize * 4, VK_IMAGE_LAYOUT_UNDEFINED);
     }
 
     // ---------------------------------------------------------------- the window's images
 
     void dropWindowImages() {
-        for (const auto framebuffer : framebuffers) vk.vkDestroyFramebuffer(device, framebuffer, nullptr);
-        framebuffers.clear();
-        for (const auto semaphore : rendered) vk.vkDestroySemaphore(device, semaphore, nullptr);
-        rendered.clear();
-        for (const auto view : swapViews) vk.vkDestroyImageView(device, view, nullptr);
-        swapViews.clear();
         if (pictureFramebuffer != VK_NULL_HANDLE) vk.vkDestroyFramebuffer(device, pictureFramebuffer, nullptr);
         pictureFramebuffer = VK_NULL_HANDLE;
         for (auto* image : {&refined, &draft, &half, &quarter, &eighth, &glass, &pictureImage}) destroy(*image);
+        const std::scoped_lock lock{sharedMutex};
+        retireShared();
     }
 
-    /// Makes the swapchain and every image of the size of the window again. Leaves width and height at 0 when the window
-    /// cannot be presented into (minimised).
+    [[nodiscard]] VkResult makeFramebuffer(VkRenderPass pass, VkImageView view, VkExtent2D extent, VkFramebuffer& made) {
+        const VkFramebufferCreateInfo frame{.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                                            .renderPass = pass,
+                                            .attachmentCount = 1,
+                                            .pAttachments = &view,
+                                            .width = extent.width,
+                                            .height = extent.height,
+                                            .layers = 1};
+        return vk.vkCreateFramebuffer(device, &frame, nullptr, &made);
+    }
+
+    /// Makes every image of the size of the window again. Leaves width and height at 0 while the window has none.
     [[nodiscard]] std::expected<void, std::string> rebuild() {
         {
             const std::scoped_lock lock{queueMutex};
@@ -582,79 +819,8 @@ struct Renderer::Impl {
         }
         dropWindowImages();
         width = height = 0;
-        VkSurfaceCapabilitiesKHR caps{};
-        if (const auto r = vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps); r != VK_SUCCESS)
-            return std::unexpected(failed("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", r));
-        VkExtent2D extent = caps.currentExtent;
-        if (extent.width == 0xffffffffU) {
-            extent.width = std::clamp(wantedWidth, caps.minImageExtent.width, caps.maxImageExtent.width);
-            extent.height = std::clamp(wantedHeight, caps.minImageExtent.height, caps.maxImageExtent.height);
-        }
+        const VkExtent2D extent{wantedWidth, wantedHeight};
         if (extent.width == 0 || extent.height == 0) return {};
-
-        std::uint32_t modes = 0;
-        vk.vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, &modes, nullptr);
-        std::vector<VkPresentModeKHR> offered(modes);
-        vk.vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, &modes, offered.data());
-        // The newest image replaces the one that waits: a frame never queues behind the screen.
-        const VkPresentModeKHR mode = std::ranges::contains(offered, VK_PRESENT_MODE_MAILBOX_KHR) ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
-        std::uint32_t images = caps.minImageCount + 1;
-        if (caps.maxImageCount != 0) images = std::min(images, caps.maxImageCount);
-        const VkCompositeAlphaFlagBitsKHR alpha =
-            (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0 ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
-        const VkSwapchainKHR old = swapchain;
-        const VkSwapchainCreateInfoKHR info{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-                                            .surface = surface,
-                                            .minImageCount = images,
-                                            .imageFormat = swapFormat,
-                                            .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
-                                            .imageExtent = extent,
-                                            .imageArrayLayers = 1,
-                                            .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                                            .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
-                                            .preTransform = caps.currentTransform,
-                                            .compositeAlpha = alpha,
-                                            .presentMode = mode,
-                                            .clipped = VK_TRUE,
-                                            .oldSwapchain = old};
-        const auto created = vk.vkCreateSwapchainKHR(device, &info, nullptr, &swapchain);
-        if (old != VK_NULL_HANDLE) vk.vkDestroySwapchainKHR(device, old, nullptr);
-        if (created != VK_SUCCESS) {
-            swapchain = VK_NULL_HANDLE;
-            return std::unexpected(failed("vkCreateSwapchainKHR", created));
-        }
-        std::uint32_t count = 0;
-        vk.vkGetSwapchainImagesKHR(device, swapchain, &count, nullptr);
-        swapImages.resize(count);
-        vk.vkGetSwapchainImagesKHR(device, swapchain, &count, swapImages.data());
-        const auto framebuffer = [&](VkRenderPass pass, VkImageView view, VkFramebuffer& made) {
-            const VkFramebufferCreateInfo frame{.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-                                                .renderPass = pass,
-                                                .attachmentCount = 1,
-                                                .pAttachments = &view,
-                                                .width = extent.width,
-                                                .height = extent.height,
-                                                .layers = 1};
-            return vk.vkCreateFramebuffer(device, &frame, nullptr, &made);
-        };
-        for (const auto image : swapImages) {
-            const VkImageViewCreateInfo view{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                                             .image = image,
-                                             .viewType = VK_IMAGE_VIEW_TYPE_2D,
-                                             .format = swapFormat,
-                                             .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-            VkImageView made = VK_NULL_HANDLE;
-            if (const auto r = vk.vkCreateImageView(device, &view, nullptr, &made); r != VK_SUCCESS) return std::unexpected(failed("vkCreateImageView", r));
-            swapViews.push_back(made);
-            VkFramebuffer target = VK_NULL_HANDLE;
-            if (const auto r = framebuffer(presentPass, made, target); r != VK_SUCCESS) return std::unexpected(failed("vkCreateFramebuffer", r));
-            framebuffers.push_back(target);
-            const VkSemaphoreCreateInfo semaphore{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-            VkSemaphore signal = VK_NULL_HANDLE;
-            vk.vkCreateSemaphore(device, &semaphore, nullptr, &signal);
-            rendered.push_back(signal);
-        }
-
         const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         const auto part = [](std::uint32_t size, std::uint32_t divisor) { return std::max(1U, (size + divisor - 1) / divisor); };
         const std::array<std::tuple<Image*, std::uint32_t>, 6> wanted{{{&refined, 1}, {&draft, 1}, {&half, 2}, {&quarter, 4}, {&eighth, 8}, {&glass, 4}}};
@@ -663,10 +829,10 @@ struct Renderer::Impl {
             if (!made) return std::unexpected(made.error());
             *image = *made;
         }
-        auto picture = makeImage(extent.width, extent.height, swapFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        auto picture = makeImage(extent.width, extent.height, shownFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         if (!picture) return std::unexpected(picture.error());
         pictureImage = *picture;
-        if (const auto r = framebuffer(picturePass, pictureImage.view, pictureFramebuffer); r != VK_SUCCESS) return std::unexpected(failed("vkCreateFramebuffer", r));
+        if (const auto r = makeFramebuffer(picturePass, pictureImage.view, extent, pictureFramebuffer); r != VK_SUCCESS) return std::unexpected(failed("vkCreateFramebuffer", r));
         {
             const std::scoped_lock lock{uploadMutex};
             auto ready = immediately([&](VkCommandBuffer commands) {
@@ -721,10 +887,8 @@ struct Renderer::Impl {
         image(composeSet, 0, sampled, linear, refined.view, general);
         image(composeSet, 1, sampled, linear, draft.view, general);
         image(composeSet, 2, sampled, linear, glass.view, general);
-        image(composeSet, 3, sampled, linear, blank.view, readOnly);
-        buffer(composeSet, 4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, composeBlock);
+        buffer(composeSet, 3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, composeBlock);
         vk.vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
-        shownPage = 0;
     }
 
     /// The pipeline of a pass, specialized for its fractal.
@@ -756,44 +920,36 @@ struct Renderer::Impl {
         return made;
     }
 
-    void showPage(VkImageView view) {
-        const VkDescriptorImageInfo info{linear, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                         .dstSet = composeSet,
-                                         .dstBinding = 3,
-                                         .descriptorCount = 1,
-                                         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                         .pImageInfo = &info};
-        vk.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
-    }
-
     // ---------------------------------------------------------------- a frame
 
+    /// Gives the image to whoever shows it: the shared one, else the copy in memory. A refusal is not a failure: the window
+    /// may be hidden, and says when it wants an image again.
+    void hand(const SharedImage* shared, bool copied) {
+        FinishedImage image{.width = width, .height = height};
+        if (shared != nullptr) {
+            image.format = shared->format;
+            image.planes = shared->planes;
+            *shared->read = true;
+            if (!show(image, giveBack(*shared))) *shared->read = false;
+        } else if (copied) {
+            image.pixels = static_cast<const std::uint8_t*>(readback.mapped);
+            image.stride = std::size_t{width} * 4;
+            static_cast<void>(show(image, {}));
+        }
+    }
+
     [[nodiscard]] std::expected<Timing, std::string> render(const DrawPlan& plan, Picture* picture) {
-        if (stale.exchange(false) || swapchain == VK_NULL_HANDLE) {
+        if (stale.exchange(false) || width == 0) {
             if (auto rebuilt = rebuild(); !rebuilt) return std::unexpected(rebuilt.error());
         }
         if (width == 0 || height == 0) return Timing{};
 
-        // The page: its texture stays alive until this frame is over, the caller holds it.
-        PageTexture page = plan.page;
-        {
-            const std::scoped_lock lock{uploadMutex};
-            const auto found = textures.find(page.id);
-            if (found == textures.end()) page = {};
-            if (page.id != shownPage) {
-                showPage(page.id != 0 ? found->second.view : blank.view);
-                shownPage = page.id;
-            }
-        }
-
         const auto w = static_cast<float>(width), h = static_cast<float>(height);
         ComposeBlock block;
         block.window = {w, h, 1.0F / w, 1.0F / h};
-        block.source = {plan.draftU, plan.draftV, static_cast<float>(plan.refinedRows), page.id != 0 ? 1.0F : 0.0F};
+        block.source = {plan.draftU, plan.draftV, static_cast<float>(plan.refinedRows), 0.0F};
         const std::size_t panels = std::min(plan.panels.size(), maxPanels);
         block.counts = {static_cast<float>(panels), plan.pixelRatio, static_cast<float>(std::fmod(plan.seconds, 64.0)), 0.0F};
-        block.pageSize = {static_cast<float>(page.width), static_cast<float>(page.height), 0.0F, 0.0F};
         for (std::size_t i = 0; i < panels; ++i) {
             const Panel& panel = plan.panels[i];
             block.panels[i * 3] = {panel.x, panel.y, panel.width, panel.height};
@@ -804,7 +960,7 @@ struct Renderer::Impl {
         if (plan.draft) std::memcpy(frameBlocks[0].mapped, &plan.draft->frame, sizeof(GpuFrame));
         if (plan.refine) std::memcpy(frameBlocks[1].mapped, &plan.refine->frame, sizeof(GpuFrame));
 
-        // Compiled before an image of the window is taken: the first sight of a fractal may take a moment.
+        // The first sight of a fractal compiles its pipeline, which may take a moment.
         VkPipeline draftPipeline = VK_NULL_HANDLE, refinePipeline = VK_NULL_HANDLE;
         for (const auto& [pass, made] : {std::pair{&plan.draft, &draftPipeline}, std::pair{&plan.refine, &refinePipeline}})
             if (*pass) {
@@ -813,13 +969,15 @@ struct Renderer::Impl {
                 *made = *pipeline;
             }
 
-        std::uint32_t index = 0;
-        const auto got = vk.vkAcquireNextImageKHR(device, swapchain, 2'000'000'000ULL, acquired, VK_NULL_HANDLE, &index);
-        if (got == VK_ERROR_OUT_OF_DATE_KHR) {
-            stale = true;
-            return Timing{};
+        // Where the image goes: into one that is shared with the window, or into memory for it.
+        const bool given = plan.show && show;
+        SharedImage* shared = given ? freeShared() : nullptr;
+        bool copied = picture != nullptr, missed = false;
+        if (given && shared == nullptr) {
+            const std::scoped_lock lock{sharedMutex};
+            missed = sharing.has_value();  // every image is still read
+            copied = copied || !missed;
         }
-        if (got != VK_SUCCESS && got != VK_SUBOPTIMAL_KHR) return std::unexpected(failed("vkAcquireNextImageKHR", got));
 
         const VkCommandBuffer commands = frameCommands;
         const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -880,11 +1038,17 @@ struct Renderer::Impl {
             vk.vkCmdDraw(commands, 3, 1, 0, 0);
             vk.vkCmdEndRenderPass(commands);
         };
-        composeInto(presentPass, framebuffers[index]);
-        if (picture != nullptr) {
-            if (auto grown = grow(readback, VkDeviceSize{width} * height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT); !grown) picture = nullptr;
+        if (shared != nullptr) {
+            composeInto(sharedPass, shared->framebuffer);
+            handOver(commands, shared->image.image);
         }
-        if (picture != nullptr) {
+        if (copied) {
+            if (auto grown = grow(readback, VkDeviceSize{width} * height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT); !grown) {
+                copied = false;
+                picture = nullptr;
+            }
+        }
+        if (copied) {
             composeInto(picturePass, pictureFramebuffer);
             const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {width, height, 1}};
             vk.vkCmdCopyImageToBuffer(commands, pictureImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &region);
@@ -893,15 +1057,7 @@ struct Renderer::Impl {
         }
         vk.vkEndCommandBuffer(commands);
 
-        const VkPipelineStageFlags waits = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        const VkSubmitInfo submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                                  .waitSemaphoreCount = 1,
-                                  .pWaitSemaphores = &acquired,
-                                  .pWaitDstStageMask = &waits,
-                                  .commandBufferCount = 1,
-                                  .pCommandBuffers = &commands,
-                                  .signalSemaphoreCount = 1,
-                                  .pSignalSemaphores = &rendered[index]};
+        const VkSubmitInfo submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
         vk.vkResetFences(device, 1, &frameFence);
         const auto before = std::chrono::steady_clock::now();
         {
@@ -910,36 +1066,21 @@ struct Renderer::Impl {
         }
         if (const auto r = vk.vkWaitForFences(device, 1, &frameFence, VK_TRUE, patience); r != VK_SUCCESS) return std::unexpected(failed("vkWaitForFences", r));
         Timing timing;
+        timing.missed = missed;
         timing.total = timing.fractal = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();
         std::array<std::uint64_t, 2> times{};
         if (tick > 0.0 && vk.vkGetQueryPoolResults(device, clock, 0, 2, sizeof(times), times.data(), sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
             times[1] >= times[0])
             timing.fractal = std::min(timing.total, static_cast<double>(times[1] - times[0]) * tick);
 
-        const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-                                       .waitSemaphoreCount = 1,
-                                       .pWaitSemaphores = &rendered[index],
-                                       .swapchainCount = 1,
-                                       .pSwapchains = &swapchain,
-                                       .pImageIndices = &index};
-        VkResult shown = VK_SUCCESS;
-        {
-            const std::scoped_lock lock{queueMutex};
-            shown = vk.vkQueuePresentKHR(queue, &present);
-        }
-        if (shown == VK_ERROR_OUT_OF_DATE_KHR || shown == VK_SUBOPTIMAL_KHR)
-            stale = true;
-        else if (shown != VK_SUCCESS)
-            return std::unexpected(failed("vkQueuePresentKHR", shown));
+        if (given) hand(shared, copied);
 
         if (picture != nullptr) {
             picture->width = width;
             picture->height = height;
             picture->rgba.resize(std::size_t{width} * height * 4);
             std::memcpy(picture->rgba.data(), readback.mapped, picture->rgba.size());
-            if (swapFormat == VK_FORMAT_B8G8R8A8_UNORM)
-                for (std::size_t i = 0; i < picture->rgba.size(); i += 4) std::swap(picture->rgba[i], picture->rgba[i + 2]);
-            for (std::size_t i = 3; i < picture->rgba.size(); i += 4) picture->rgba[i] = 255;
+            for (std::size_t i = 0; i < picture->rgba.size(); i += 4) std::swap(picture->rgba[i], picture->rgba[i + 2]);
         }
         return timing;
     }
@@ -948,15 +1089,14 @@ struct Renderer::Impl {
         if (device != VK_NULL_HANDLE) {
             vk.vkDeviceWaitIdle(device);
             dropWindowImages();
-            for (auto& [id, texture] : textures) destroy(texture);
-            textures.clear();
+            // Whoever still reads one holds its memory by a descriptor of its own.
+            for (const auto& former : formerImages) destroy(*former);
+            formerImages.clear();
             destroy(palette);
-            destroy(blank);
             for (auto& block : frameBlocks) destroy(block);
             for (auto& reference : references) destroy(reference);
             for (auto& steps : linearSteps) destroy(steps);
             for (auto* buffer : {&composeBlock, &staging, &readback}) destroy(*buffer);
-            if (swapchain != VK_NULL_HANDLE) vk.vkDestroySwapchainKHR(device, swapchain, nullptr);
             for (const auto& [key, pipeline] : fractals) vk.vkDestroyPipeline(device, pipeline, nullptr);
             for (const auto code : {plane32, plane64, solid})
                 if (code != VK_NULL_HANDLE) vk.vkDestroyShaderModule(device, code, nullptr);
@@ -969,19 +1109,17 @@ struct Renderer::Impl {
             if (pool != VK_NULL_HANDLE) vk.vkDestroyDescriptorPool(device, pool, nullptr);
             for (const auto sampler : {linear, loop})
                 if (sampler != VK_NULL_HANDLE) vk.vkDestroySampler(device, sampler, nullptr);
-            for (const auto pass : {presentPass, picturePass})
+            for (const auto pass : {sharedPass, picturePass})
                 if (pass != VK_NULL_HANDLE) vk.vkDestroyRenderPass(device, pass, nullptr);
             for (const auto fence : {frameFence, uploadFence})
                 if (fence != VK_NULL_HANDLE) vk.vkDestroyFence(device, fence, nullptr);
             if (clock != VK_NULL_HANDLE) vk.vkDestroyQueryPool(device, clock, nullptr);
-            if (acquired != VK_NULL_HANDLE) vk.vkDestroySemaphore(device, acquired, nullptr);
             for (const auto commandPool : {framePool, uploadPool})
                 if (commandPool != VK_NULL_HANDLE) vk.vkDestroyCommandPool(device, commandPool, nullptr);
             vk.vkDestroyDevice(device, nullptr);
             device = VK_NULL_HANDLE;
         }
         if (instance != VK_NULL_HANDLE) {
-            if (surface != VK_NULL_HANDLE) vk.vkDestroySurfaceKHR(instance, surface, nullptr);
             vk.vkDestroyInstance(instance, nullptr);
             instance = VK_NULL_HANDLE;
         }
@@ -991,7 +1129,28 @@ struct Renderer::Impl {
 Renderer::Renderer() : impl(std::make_unique<Impl>()) {}
 Renderer::~Renderer() = default;
 
-std::string Renderer::start(const NativeWindow& window, std::string_view preferredDevice) { return impl->start(window, preferredDevice); }
+std::string Renderer::start(std::string_view preferredDevice, ShowImage show) {
+    impl->show = std::move(show);
+    return impl->start(preferredDevice);
+}
+
+std::vector<SharedFormat> Renderer::sharedFormats(std::span<const SharedFormat> accepted) {
+    std::vector<SharedFormat> common;
+    if (!impl->canShare) return common;
+    const auto own = impl->modifiers();
+    // Without alpha first: whoever shows an opaque image need not look for what is behind it.
+    for (const auto fourcc : {fourccXrgb, fourccArgb})
+        for (const auto& [modifier, planes] : own)
+            if (std::ranges::contains(accepted, SharedFormat{fourcc, modifier})) common.push_back({fourcc, modifier});
+    std::ranges::stable_partition(common, [](const SharedFormat& format) { return format.modifier != 0; });  // rows in order: the slowest, last
+    return common;
+}
+std::expected<SharedProbe, std::string> Renderer::probe(const SharedFormat& format) { return impl->probe(format); }
+void Renderer::share(std::optional<SharedFormat> format) {
+    const std::scoped_lock lock{impl->sharedMutex};
+    impl->sharing = impl->canShare ? format : std::nullopt;
+}
+
 std::string Renderer::deviceName() const { return impl->name; }
 bool Renderer::hasDouble() const { return impl->doubles; }
 
@@ -1003,8 +1162,7 @@ void Renderer::resize(std::uint32_t width, std::uint32_t height) {
 }
 
 std::expected<std::pair<std::uint32_t, std::uint32_t>, std::string> Renderer::extent() {
-    // A window that had no size is asked again: it may be back.
-    if (impl->stale.exchange(false) || impl->swapchain == VK_NULL_HANDLE || impl->width == 0) {
+    if (impl->stale.exchange(false)) {
         if (auto rebuilt = impl->rebuild(); !rebuilt) return std::unexpected(rebuilt.error());
     }
     return std::pair{impl->width, impl->height};
@@ -1042,40 +1200,5 @@ void Renderer::setReference(std::span<const double> points, std::span<const Line
 }
 
 std::expected<Timing, std::string> Renderer::render(const DrawPlan& plan, Picture* picture) { return impl->render(plan, picture); }
-
-std::expected<std::uint64_t, std::string> Renderer::createTexture(std::uint32_t width, std::uint32_t height) {
-    if (impl->device == VK_NULL_HANDLE || width == 0 || height == 0) return std::unexpected("no device, or an empty texture");
-    auto made = impl->makeImage(width, height, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-    if (!made) return std::unexpected(made.error());
-    const std::scoped_lock lock{impl->uploadMutex};
-    // Sampled before its first image would be an error: it starts transparent.
-    const std::vector<std::uint8_t> nothing(std::size_t{width} * height * 4, 0);
-    if (auto filled = impl->fill(*made, nothing.data(), std::size_t{width} * 4, VK_IMAGE_LAYOUT_UNDEFINED); !filled) {
-        impl->destroy(*made);
-        return std::unexpected(filled.error());
-    }
-    const auto id = impl->nextTexture++;
-    impl->textures.emplace(id, *made);
-    return id;
-}
-
-std::expected<void, std::string> Renderer::upload(std::uint64_t texture, const std::uint8_t* bgra, std::size_t stride, std::uint32_t width, std::uint32_t height) {
-    const std::scoped_lock lock{impl->uploadMutex};
-    const auto found = impl->textures.find(texture);
-    if (found == impl->textures.end()) return std::unexpected("no such texture");
-    if (found->second.width != width || found->second.height != height) return std::unexpected("the image is not of the size of its texture");
-    return impl->fill(found->second, bgra, stride, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-}
-
-void Renderer::destroyTexture(std::uint64_t texture) {
-    const std::scoped_lock lock{impl->uploadMutex};
-    const auto found = impl->textures.find(texture);
-    if (found == impl->textures.end()) return;
-    // The frame that may still sample it is waited for by the thread that renders before it returns; an upload is not
-    // running, since this thread holds its mutex.
-    Image gone = found->second;
-    impl->textures.erase(found);
-    impl->destroy(gone);
-}
 
 }  // namespace fractal::engine

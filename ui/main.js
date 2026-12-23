@@ -145,7 +145,7 @@ function toast(text, time = 3200) {
 
 async function save() {
   // The fractal alone, without the interface: that is what one wants to keep.
-  try { toast(`${t('Saved:')} ${await call('save', false)}`, 5000); } catch (error) { toast(`${t('The picture was not saved:')} ${error.message}`, 6000); }
+  try { toast(`${t('Saved:')} ${await call('save')}`, 5000); } catch (error) { toast(`${t('The picture was not saved:')} ${error.message}`, 6000); }
 }
 function hide() {
   if (document.body.classList.toggle('bare')) toast(t('Press H to bring the interface back'), 2200);
@@ -270,6 +270,11 @@ async function watch() {
 // ---------------------------------------------------------------- the keyboard
 
 addEventListener('keydown', event => {
+  if (event.key === 'F11') {
+    event.preventDefault();
+    if (!event.repeat) quietly(call('fullscreen'));
+    return;
+  }
   if (event.target.tagName === 'INPUT' || event.ctrlKey || event.altKey || event.metaKey) return;
   const step = event.shiftKey ? 0.02 : 0.1;
   const next = by => select(catalog.kinds[(catalog.kinds.indexOf(kind) + by + catalog.kinds.length) % catalog.kinds.length].id);
@@ -294,6 +299,7 @@ await webFront.ready;
 build();
 trackGlass(list => send('panels', 'panels', list));
 watch();
+if (location.hash === '#bare') document.body.classList.add('bare');  // started with --no-ui
 requestAnimationFrame(() => requestAnimationFrame(() => {
   document.body.classList.remove('waiting');
   quietly(call('ready'));
