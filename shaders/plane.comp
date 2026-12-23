@@ -1,0 +1,183 @@
+#version 450
+// The fractals of the plane. Compiled twice: with 32-bit floats, and with DOUBLE for the devices that have 64-bit ones.
+// Each variant iterates either the pixel itself, or its offset from a reference orbit (src/core/Orbit.cppm).
+#ifdef DOUBLE
+#define REAL double
+#define REAL2 dvec2
+#else
+#define REAL float
+#define REAL2 vec2
+#endif
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "frame.glsl"
+layout(std430, set = 0, binding = 3) readonly buffer Reference {
+    REAL2 orbit[];
+};
+
+// Steps of several iterations at once, where the offset is too small for its square to count: see linearSteps in Orbit.cppm.
+struct LinearStep {
+    REAL2 a, b, reach;
+};
+layout(std430, set = 0, binding = 4) readonly buffer Linear {
+    LinearStep steps[];
+};
+
+// One pipeline per fractal: the choices below are made when it is compiled, not at each iteration.
+layout(constant_id = 0) const int KIND = 0;
+layout(constant_id = 1) const bool SQUARE = true;  // the power is two
+
+const int MANDELBROT = 0, JULIA = 1, BURNING_SHIP = 2, TRICORN = 3, PHOENIX = 4, NEWTON = 5;
+const int PERTURBATION = 2;
+const int LEVELS = 16;
+
+REAL2 mul(REAL2 a, REAL2 b) { return REAL2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+REAL2 sqr(REAL2 a) { return REAL2(a.x * a.x - a.y * a.y, REAL(2.0) * a.x * a.y); }
+// An integer power by multiplications: doubles have no trigonometry in GLSL.
+REAL2 power(REAL2 z, int n) {
+    REAL2 result = n == 2 ? sqr(z) : mul(sqr(z), z);
+    for (int i = 3; i < n; ++i) result = mul(result, z);
+    return result;
+}
+
+// How many iterations an orbit of radius² r2 took to escape, made continuous.
+float smoothCount(int i, float r2, float n) {
+    if ((frame.mode.w & FLAG_SMOOTH) == 0) return float(i);
+    return float(i) + 1.0 - log(log(min(r2, 1.0e38)) / log(frame.colour.w)) / log(n);
+}
+
+vec3 escaped(float count) {
+    return paletteAt(frame.colour.x * 0.09 * sqrt(max(count, 0.0)) + frame.colour.y);
+}
+
+vec3 interior(vec2 z) {
+    const float glow = frame.colour.z;
+    if (glow <= 0.0) return vec3(0.0);
+    return paletteAt(0.5 * dot(z, z) + frame.colour.y) * glow * 0.45;
+}
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, band.firstRow);
+    if (pixel.x >= int(frame.size.x) || pixel.y >= band.endRow) return;
+    // The pixel, in half heights from the centre, y upwards.
+    const vec2 p = (vec2(pixel) + 0.5 + jitter(frame.mode.z)) * frame.size.zw;
+    const vec2 offset = vec2((p.x - 0.5) * 2.0 * frame.view.w, (0.5 - p.y) * 2.0);
+#ifdef DOUBLE
+    const REAL halfHeight = packDouble2x32(frame.scaleBits.xy);
+    const REAL2 centre = REAL2(packDouble2x32(frame.centreBits.xy), packDouble2x32(frame.centreBits.zw));
+#else
+    const REAL halfHeight = frame.view.z;
+    const REAL2 centre = frame.view.xy;
+#endif
+    const int kind = KIND, iterations = frame.mode.y;
+    const int n = SQUARE ? 2 : int(frame.shape.x);
+    const REAL bailout = REAL(frame.colour.w);
+    const REAL2 constant = REAL2(frame.shape.yz);
+    const REAL2 from = REAL2(offset) * halfHeight;
+    vec3 colour;
+
+    if (int(frame.scaleBits.w) == PERTURBATION) {
+        // z = Z + d: only d is iterated, and it stays small.
+        const bool julia = kind == JULIA;
+        const int last = int(frame.scaleBits.z) - 1;
+        REAL2 d = julia ? from : REAL2(0.0);
+        const REAL2 e = julia ? REAL2(0.0) : from;
+        REAL2 z = REAL2(0.0);
+        REAL r2 = REAL(0.0);
+        int m = 0, i = 0;
+        bool gone = false;
+        while (i < iterations) {
+            // The longest step that starts here and holds. Not by the length of d: its square is nothing in a float.
+            int jump = -1, stride = 1;
+            if (m > 0) {
+                const REAL reach = max(abs(d.x), abs(d.y)) * REAL(1.4142136);
+                int first = 0, entries = last - 1;
+                for (int level = 1; level < LEVELS; ++level) {
+                    first += entries;
+                    entries >>= 1;
+                    const int from = m - 1, entry = from >> level;
+                    if ((from & ((1 << level) - 1)) != 0 || entry >= entries || i + (1 << level) > iterations || reach >= steps[first + entry].reach.x) break;
+                    jump = first + entry;
+                    stride = 1 << level;
+                }
+            }
+            if (jump >= 0)
+                d = mul(steps[jump].a, d) + mul(steps[jump].b, e);
+            else
+                d = REAL(2.0) * mul(orbit[m], d) + sqr(d) + e;
+            m += stride;
+            i += stride;
+            z = orbit[m] + d;
+            r2 = dot(z, z);
+            if (r2 > bailout) {
+                gone = true;
+                break;
+            }
+            if (r2 < dot(d, d) || m >= last) {
+                d = z - orbit[0];
+                m = 0;
+            }
+        }
+        colour = gone ? escaped(smoothCount(i - 1, float(r2), 2.0)) : interior(vec2(z));
+    } else if (kind == NEWTON) {
+        // Newton's method on z^n - 1: the colour says which root, the shade how fast.
+        REAL2 z = centre + from;
+        const REAL relax = REAL(frame.extra.w);
+        float steps = float(iterations);
+        for (int i = 0; i < iterations; ++i) {
+            const REAL2 zn1 = n == 2 ? z : power(z, n - 1);
+            const REAL2 f = mul(zn1, z) - REAL2(1.0, 0.0);
+            const REAL size = dot(f, f);
+            if (size < REAL(1.0e-10)) {
+                steps = float(i) - log2(max(log(max(float(size), 1.0e-37)) / log(1.0e-10), 1.0e-6));
+                break;
+            }
+            const REAL2 slope = REAL(n) * zn1;
+            const REAL norm = dot(slope, slope);
+            if (norm == REAL(0.0)) break;
+            z -= relax * mul(f, REAL2(slope.x, -slope.y)) / norm;
+        }
+        const vec2 end = vec2(z);
+        const float root = floor(fract(atan(end.y, end.x) / TAU + 0.5 / float(n)) * float(n));
+        const float shade = exp(-0.11 * frame.colour.x * steps);
+        colour = steps < float(iterations) ? paletteAt(root / float(n) + frame.colour.y) * (0.12 + 0.88 * shade) : vec3(0.0);
+    } else {
+        const bool fromPixel = (frame.mode.w & FLAG_JULIA) != 0;
+        REAL2 z = fromPixel ? centre + from : REAL2(0.0);
+        const REAL2 c = fromPixel ? constant : centre + from;
+        REAL2 before = REAL2(0.0);
+        const REAL memory = REAL(frame.shape.w);
+        REAL r2 = REAL(0.0);
+        int i = 0;
+        // What never escapes costs every iteration. Two ways out of it, unless its orbits are to be shown: the main
+        // cardioid and disc of the Mandelbrot set have an equation, and an orbit that comes back where it was is a cycle.
+        const bool shortcut = frame.colour.z <= 0.0;
+        bool inside = false;
+        if (KIND == MANDELBROT && SQUARE && shortcut) {
+            const REAL x = c.x - REAL(0.25), y2 = c.y * c.y, q = x * x + y2, x1 = c.x + REAL(1.0);
+            inside = q * (q + x) <= REAL(0.25) * y2 || x1 * x1 + y2 <= REAL(0.0625);
+        }
+        REAL2 saved = z;
+        int check = 32;
+        for (; i < iterations && !inside; ++i) {
+            if (kind == BURNING_SHIP) z = REAL2(abs(z.x), -abs(z.y));
+            else if (kind == TRICORN) z.y = -z.y;
+            REAL2 next = (n == 2 ? sqr(z) : power(z, n)) + c;
+            if (kind == PHOENIX) {
+                next += memory * before;
+                before = z;
+            }
+            z = next;
+            r2 = dot(z, z);
+            if (r2 > bailout) break;
+            if (KIND != PHOENIX && shortcut) {
+                if (z == saved) inside = true;
+                if (i == check) {
+                    saved = z;
+                    check *= 2;
+                }
+            }
+        }
+        colour = i < iterations && !inside ? escaped(smoothCount(i, float(r2), float(n))) : interior(vec2(z));
+    }
+    store(pixel, colour);
+}

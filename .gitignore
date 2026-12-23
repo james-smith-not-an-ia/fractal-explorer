@@ -1,0 +1,8 @@
+build*/
+out/
+.vscode/
+.vs/
+.idea/
+.cache/
+CMakeUserPresets.json
+.cppmcache/

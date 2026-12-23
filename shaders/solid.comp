@@ -1,0 +1,215 @@
+#version 450
+// The fractals of space, by sphere tracing: each has a function that bounds the distance to its surface from below, and a
+// ray advances by that distance until it touches. Light, shadows and occlusion ask the same function.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "frame.glsl"
+
+layout(constant_id = 0) const int KIND = 6;  // one pipeline per fractal
+
+const int MANDELBULB = 6, MANDELBOX = 7, QUATERNION = 8, MENGER = 9, SIERPINSKI = 10, KALEIDOSCOPE = 11;
+const float FAR = 80.0;
+
+mat2 turn(float angle) {
+    const float c = cos(angle), s = sin(angle);
+    return mat2(c, -s, s, c);
+}
+
+// The distance to the surface from p, and in `trap` what the orbit came close to: it gives the surface its colours.
+float estimate(vec3 p, out vec4 trap) {
+    const int kind = KIND, iterations = frame.mode.y;
+    trap = vec4(1.0e9);
+    if (kind == MANDELBULB) {
+        const float power = frame.shape.x;
+        vec3 z = p;
+        float dr = 1.0, r = length(z);
+        for (int i = 0; i < iterations; ++i) {
+            r = length(z);
+            if (r > 2.0) break;
+            const float theta = acos(clamp(z.y / r, -1.0, 1.0)) * power, phi = atan(z.z, z.x) * power;
+            dr = pow(r, power - 1.0) * power * dr + 1.0;
+            z = pow(r, power) * vec3(sin(theta) * cos(phi), cos(theta), sin(theta) * sin(phi)) + p;
+            trap = min(trap, vec4(abs(z), dot(z, z)));
+        }
+        return 0.5 * log(max(r, 1.0e-6)) * r / dr;
+    }
+    if (kind == MANDELBOX) {
+        const float scale = frame.shape2.x, inner = frame.shape2.y * frame.shape2.y;
+        vec3 z = p;
+        float dr = 1.0;
+        for (int i = 0; i < iterations; ++i) {
+            z = clamp(z, -1.0, 1.0) * 2.0 - z;
+            const float r2 = dot(z, z);
+            const float k = r2 < inner ? 1.0 / inner : (r2 < 1.0 ? 1.0 / r2 : 1.0);
+            z = z * (k * scale) + p;
+            dr = dr * k * abs(scale) + 1.0;
+            trap = min(trap, vec4(abs(z) * 0.35, r2));
+        }
+        return length(z) / abs(dr);
+    }
+    if (kind == QUATERNION) {
+        const vec4 c = vec4(frame.shape.yz, frame.extra.xy);
+        vec4 q = vec4(p, 0.0);
+        float dq2 = 1.0, q2 = dot(q, q);
+        for (int i = 0; i < iterations; ++i) {
+            dq2 *= 4.0 * q2;
+            q = vec4(q.x * q.x - dot(q.yzw, q.yzw), 2.0 * q.x * q.yzw) + c;
+            q2 = dot(q, q);
+            trap = min(trap, vec4(abs(q.xyz), q2));
+            if (q2 > 16.0) break;
+        }
+        return 0.25 * sqrt(q2 / dq2) * log(max(q2, 1.0e-6));
+    }
+    if (kind == MENGER) {
+        const float twist = frame.extra.z;
+        p.xz = turn(twist * p.y * 1.2) * p.xz;
+        const vec3 box = abs(p) - 1.0;
+        float d = length(max(box, 0.0)) + min(max(box.x, max(box.y, box.z)), 0.0);
+        float s = 1.0;
+        for (int i = 0; i < iterations; ++i) {
+            const vec3 a = mod(p * s, 2.0) - 1.0;
+            s *= 3.0;
+            const vec3 r = abs(1.0 - 3.0 * abs(a));
+            const float cut = (min(max(r.x, r.y), min(max(r.y, r.z), max(r.z, r.x))) - 1.0) / s;
+            if (cut > d) {
+                d = cut;
+                trap = vec4(abs(a), 0.25 + float(i) * 0.37);
+            }
+        }
+        if (trap.w > 1.0e8) trap = vec4(abs(p), 0.1);
+        return d * (1.0 - 0.45 * min(abs(twist), 1.0));
+    }
+    if (kind == SIERPINSKI) {
+        const float scale = frame.shape2.x;
+        vec3 z = p;
+        float factor = 1.0;
+        for (int i = 0; i < iterations; ++i) {
+            if (z.x + z.y < 0.0) z.xy = -z.yx;
+            if (z.x + z.z < 0.0) z.xz = -z.zx;
+            if (z.y + z.z < 0.0) z.zy = -z.yz;
+            z = z * scale - (scale - 1.0);
+            factor *= scale;
+            trap = min(trap, vec4(abs(z) * 0.3, dot(z, z) * 0.05));
+        }
+        return (length(z) - 1.5) / factor;
+    }
+    // Kaleidoscopic IFS: a rotation, the folds of a cube, another rotation, a scaling about a corner.
+    const float scale = frame.shape2.x;
+    const mat2 first = turn(frame.shape2.z), second = turn(frame.shape2.w);
+    vec3 z = p;
+    float factor = 1.0;
+    for (int i = 0; i < iterations; ++i) {
+        z.xy = first * z.xy;
+        z = abs(z);
+        if (z.x < z.y) z.xy = z.yx;
+        if (z.x < z.z) z.xz = z.zx;
+        if (z.y < z.z) z.yz = z.zy;
+        z.yz = second * z.yz;
+        z = z * scale - vec3(1.0, 1.0, 1.0) * (scale - 1.0);
+        if (z.z < -0.5 * (scale - 1.0)) z.z += scale - 1.0;
+        factor *= scale;
+        trap = min(trap, vec4(abs(z) * 0.3, dot(z, z) * 0.04));
+    }
+    return (length(z) - 1.2) / factor;
+}
+
+float estimate(vec3 p) {
+    vec4 unused;
+    return estimate(p, unused);
+}
+
+// How much of the light reaches p: 1 in the open, less as the ray to the light grazes the surface.
+float shadow(vec3 p, vec3 towards, float start) {
+    float light = 1.0, t = start;
+    for (int i = 0; i < 48; ++i) {
+        const float d = estimate(p + towards * t);
+        light = min(light, 10.0 * d / t);
+        if (light < 0.02) break;
+        t += clamp(d, start * 0.5, 0.4);
+        if (t > 8.0) break;
+    }
+    return clamp(light, 0.0, 1.0);
+}
+
+float occlusion(vec3 p, vec3 normal, float reach) {
+    float open = 0.0, weight = 1.0, total = 0.0;
+    for (int i = 1; i <= 5; ++i) {
+        const float h = reach * float(i);
+        open += weight * clamp(estimate(p + normal * h) / h, 0.0, 1.0);
+        total += weight;
+        weight *= 0.7;
+    }
+    return open / total;
+}
+
+vec3 sky(vec3 direction) {
+    const vec3 tint = paletteAt(0.55 + frame.colour.y);
+    const float h = direction.y * 0.5 + 0.5;
+    return mix(vec3(0.012, 0.014, 0.022), tint * 0.16 + vec3(0.02, 0.025, 0.04), h * h);
+}
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, band.firstRow);
+    if (pixel.x >= int(frame.size.x) || pixel.y >= band.endRow) return;
+    const int sampleIndex = frame.mode.z;
+    const vec2 p = (vec2(pixel) + 0.5 + jitter(sampleIndex)) * frame.size.zw;
+    const vec2 screen = vec2((p.x - 0.5) * 2.0 * frame.view.w, (0.5 - p.y) * 2.0) * frame.eye.w;
+    vec3 origin = frame.eye.xyz;
+    vec3 direction = normalize(frame.forward.xyz + frame.right.xyz * screen.x + frame.up.xyz * screen.y);
+    // A lens: each sample leaves from another point of it towards the same point of the plane in focus.
+    if (frame.right.w > 0.0 && sampleIndex > 0) {
+        const vec2 r = fract(vec2(0.8191725133961645, 0.6710436067037893) * float(sampleIndex) + hash(vec2(pixel)));
+        const vec2 lens = sqrt(r.x) * vec2(cos(TAU * r.y), sin(TAU * r.y)) * frame.right.w;
+        const vec3 focus = origin + direction * (frame.up.w / dot(direction, frame.forward.xyz));
+        origin += frame.right.xyz * lens.x + frame.up.xyz * lens.y;
+        direction = normalize(focus - origin);
+    }
+
+    // A pixel seen from the eye spans this much per unit of distance: nothing finer is worth finding.
+    const float grain = 2.0 * frame.eye.w * frame.size.w / frame.forward.w;
+    const int steps = int(clamp(160.0 * frame.forward.w, 80.0, 420.0));
+    float t = 0.0, nearest = 1.0e9;
+    bool hit = false;
+    int i = 0;
+    for (; i < steps; ++i) {
+        const float d = estimate(origin + direction * t);
+        const float threshold = max(t * grain, 2.0e-6);
+        nearest = min(nearest, d / max(t, 1.0e-3));
+        if (d < threshold) {
+            hit = true;
+            break;
+        }
+        t += d * 0.92;
+        if (t > FAR) break;
+    }
+
+    const vec3 behind = sky(direction);
+    vec3 colour = behind;
+    if (hit) {
+        const vec3 at = origin + direction * t;
+        const float e = max(t * grain, 2.0e-6);
+        const vec2 k = vec2(1.0, -1.0);
+        vec4 trap;
+        estimate(at, trap);
+        const vec3 normal = normalize(k.xyy * estimate(at + k.xyy * e) + k.yyx * estimate(at + k.yyx * e) + k.yxy * estimate(at + k.yxy * e) +
+                                      k.xxx * estimate(at + k.xxx * e));
+        const vec3 towards = normalize(frame.light.xyz);
+        const vec3 surface = paletteAt(frame.colour.x * (0.45 * sqrt(trap.w) + 0.35 * trap.x + 0.2 * trap.y) + frame.colour.y);
+        const float open = mix(1.0, occlusion(at, normal, e * 6.0 + 0.004), frame.light.w);
+        float lit = max(dot(normal, towards), 0.0);
+        if (frame.air.z > 0.5 && lit > 0.0) lit *= shadow(at + normal * e * 2.0, towards, e * 4.0 + 0.002);
+        const vec3 halfway = normalize(towards - direction);
+        const float shine = pow(max(dot(normal, halfway), 0.0), 48.0) * lit;
+        const float rim = pow(1.0 - max(dot(normal, -direction), 0.0), 3.0);
+        const vec3 ambient = sky(normal) * 3.2 + 0.05;
+        colour = surface * (vec3(1.0, 0.96, 0.9) * lit * 1.35 + ambient * open) + shine * 0.45 + rim * open * sky(reflect(direction, normal)) * 1.6;
+        // Crevices that took many steps to reach are deep: darker.
+        colour *= mix(1.0, 1.0 - float(i) / float(steps), 0.35 * frame.light.w);
+        colour = mix(colour, behind, 1.0 - exp(-frame.air.x * frame.air.x * 0.9 * t / max(frame.up.w, 0.05)));
+    }
+    // The light a ray picks up when it passes near the surface.
+    const vec3 halo = paletteAt(0.3 + frame.colour.y) * frame.air.y * (hit ? 0.25 : 1.0);
+    colour += halo * 0.55 * exp(-nearest * 22.0) + halo * 0.5 * float(i) / float(steps);
+    // Filmic curve, so that highlights roll off instead of clipping.
+    colour = colour * (2.51 * colour + 0.03) / (colour * (2.43 * colour + 0.59) + 0.14);
+    store(pixel, clamp(colour, 0.0, 1.0));
+}

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FractalExplorer</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="brand" class="glass" data-glass="0.6">
+  <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3 28.5 25H3.5Z M16 25 9.7 14h12.6Z"/></svg>
+  <h1>FractalExplorer</h1>
+  <span class="rule"></span>
+  <p id="formula"></p>
+</header>
+
+<nav id="tools" class="glass" data-glass="0.6" aria-label="Tools"></nav>
+
+<aside id="inspector" class="glass" data-glass="0.66" aria-label="Parameters">
+  <div class="scroll">
+    <section class="title"><h2 id="name"></h2><p id="summary"></p></section>
+    <section id="places" class="chips" aria-label="Places"></section>
+    <section id="palettes" aria-label="Palettes"></section>
+    <div id="groups"></div>
+  </div>
+</aside>
+
+<footer id="dock" class="glass" data-glass="0.6"><div id="gallery" role="tablist" aria-label="Fractals"></div></footer>
+
+<section id="hud" class="glass" data-glass="0.6" aria-label="View">
+  <div class="depth"><output id="zoom">×1</output><span id="tier" class="tier"></span></div>
+  <canvas id="gauge" width="440" height="28" aria-hidden="true"></canvas>
+  <dl id="position"></dl>
+  <div class="work"><canvas id="pulse" width="200" height="56" aria-hidden="true"></canvas><p id="rate"></p></div>
+  <div class="progress"><i id="progress"></i></div>
+  <p id="device"></p>
+</section>
+
+<section id="help" class="glass" data-glass="0.76" hidden aria-label="Help"></section>
+<div id="toast" class="glass" data-glass="0.76" role="status" hidden></div>
+<script src="WebFront.js"></script>
+<script type="module" src="main.js"></script>
+</body>
+</html>

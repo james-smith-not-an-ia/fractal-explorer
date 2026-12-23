@@ -1,0 +1,25 @@
+# The warnings of the project's own units. They are errors unless -DFRACTAL_WARNINGS_AS_ERRORS=OFF.
+option(FRACTAL_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
+
+function(fractal_set_warnings target)
+    if(MSVC)
+        set(warnings /W4 /permissive- /w14242 /w14254 /w14263 /w14265 /w14287 /w14296 /w14311 /w14826 /w14928)
+        if(FRACTAL_WARNINGS_AS_ERRORS)
+            list(APPEND warnings /WX)
+        endif()
+    else()
+        set(warnings -Wall -Wextra -Wshadow -Wnon-virtual-dtor -Wcast-align -Woverloaded-virtual -Wconversion
+            -Wsign-conversion -Wnull-dereference -Wdouble-promotion -Wformat=2 -Wimplicit-fallthrough -Wold-style-cast -Wpedantic)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            list(APPEND warnings -Wduplicated-cond -Wlogical-op -Wmisleading-indentation)
+        endif()
+        if(FRACTAL_WARNINGS_AS_ERRORS)
+            list(APPEND warnings -Werror)
+            if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+                # GCC 16 reports false positives through the inlined standard library module: they stay warnings.
+                list(APPEND warnings -Wno-error=array-bounds -Wno-error=null-dereference -Wno-error=stringop-overflow)
+            endif()
+        endif()
+    endif()
+    target_compile_options(${target} INTERFACE ${warnings})
+endfunction()

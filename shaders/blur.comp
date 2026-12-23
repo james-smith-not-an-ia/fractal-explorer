@@ -1,0 +1,31 @@
+#version 450
+// One step of the blur under the glass panels of the page: an image half as large, or twice as large, each a little softer
+// (the dual filter of Kawase).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D source;
+layout(set = 0, binding = 1, rgba16f) uniform image2D target;
+layout(push_constant) uniform Step {
+    vec4 area;  // the part of the source that holds an image, then the size of a texel of it
+    vec4 kind;  // x: 0 to go down, 1 to go up
+} push;
+
+void main() {
+    const ivec2 size = imageSize(target), pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= size.x || pixel.y >= size.y) return;
+    const vec2 uv = (vec2(pixel) + 0.5) / vec2(size) * push.area.xy, texel = push.area.zw;
+    const vec2 edge = push.area.xy - 0.5 * texel;
+    vec4 sum;
+    if (push.kind.x < 0.5) {
+        sum = textureLod(source, min(uv, edge), 0.0) * 4.0;
+        sum += textureLod(source, min(uv + texel * vec2(-1, -1), edge), 0.0) + textureLod(source, min(uv + texel * vec2(1, -1), edge), 0.0);
+        sum += textureLod(source, min(uv + texel * vec2(-1, 1), edge), 0.0) + textureLod(source, min(uv + texel * vec2(1, 1), edge), 0.0);
+        sum /= 8.0;
+    } else {
+        sum = textureLod(source, min(uv + texel * vec2(-2, 0), edge), 0.0) + textureLod(source, min(uv + texel * vec2(2, 0), edge), 0.0);
+        sum += textureLod(source, min(uv + texel * vec2(0, -2), edge), 0.0) + textureLod(source, min(uv + texel * vec2(0, 2), edge), 0.0);
+        sum += (textureLod(source, min(uv + texel * vec2(-1, -1), edge), 0.0) + textureLod(source, min(uv + texel * vec2(1, -1), edge), 0.0)) * 2.0;
+        sum += (textureLod(source, min(uv + texel * vec2(-1, 1), edge), 0.0) + textureLod(source, min(uv + texel * vec2(1, 1), edge), 0.0)) * 2.0;
+        sum /= 12.0;
+    }
+    imageStore(target, pixel, sum);
+}

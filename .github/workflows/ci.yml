@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_VERSION: "4.2.3"
+  CPPMCACHE_DIR: ${{ github.workspace }}/.cppmcache
+
+jobs:
+  core:
+    name: Core and tests
+    runs-on: ubuntu-latest
+    container: gcc:16.1.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .cppmcache
+          key: cppmcache-core-${{ github.sha }}
+          restore-keys: cppmcache-core-
+      - name: Install the tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ninja-build
+          curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz" | tar xz -C /opt
+          echo "/opt/cmake-${CMAKE_VERSION}-linux-x86_64/bin" >> "$GITHUB_PATH"
+      - run: cmake -S . -B build -G Ninja -DFRACTAL_BUILD_APP=OFF
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
+
+  application:
+    name: Application, drawn by a software Vulkan
+    runs-on: ubuntu-latest
+    container: gcc:16.1.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .cppmcache
+          key: cppmcache-application-${{ github.sha }}
+          restore-keys: cppmcache-application-
+      - name: Install the tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ninja-build git glslc libvulkan-dev libx11-dev libnss3 libgtk-3-0t64 libgbm1 libasound2t64 \
+            mesa-vulkan-drivers xvfb xauth
+          curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz" | tar xz -C /opt
+          echo "/opt/cmake-${CMAKE_VERSION}-linux-x86_64/bin" >> "$GITHUB_PATH"
+      - run: cmake -S . -B build -G Ninja
+      - run: cmake --build build --target fractal-explorer
+      - name: Draw a plane fractal, a deep one and a solid
+        run: |
+          mkdir pictures
+          for place in mandelbrot/seahorse mandelbrot/abyss mandelbulb; do
+            xvfb-run -a -s "-screen 0 1280x800x24" build/bin/fractal-explorer --no-ui --samples 1 --size 480x320 \
+              --open "$place" --shot "pictures/$(echo "$place" | tr / -).png"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pictures
+          path: pictures
